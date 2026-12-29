@@ -58,7 +58,7 @@ Check `source_quality` (`proxy` or `original`) and `rendered_from` in the previe
 - A GoPro Player MP4 export, a single lens, other raster sizes and MAX2 are outside this implementation.
 - In the `.360` original, both video strips form an equi-angular cubemap. The upper strip contains left, front and right. The lower strip contains down, back and up with rotated axes. Each outer face carries a 64-column overlap. The sampler blends both copies and projects directly to the requested view. It samples individual rays at cube edges. The camera has already mapped its lenses, so the Insta360 optical profiles, adaptive dual-fisheye seam solver and sensor-row timing model do not apply. Nearby objects can still show parallax in the overlap.
 - For the `.360` original, one exposure pose covers all six faces. There is no additional rolling-shutter correction per sensor row. A fast turn can leave physical motion blur. Use `recording inspect` to check the shutter and gyro diagnostics.
-- The [GPMF](https://gopro.github.io/gpmf-parser/) reader requires per-frame camera orientation (`CORI`), gravity (`GRAV`) and shutter (`SHUT`), plus timestamped and calibrated `GYRO` and `ACCL`. Image orientation (`IORI`) must be absent or identity. Frame channels may have up to two extra samples at the end. Corrupt fields, missing frames, incompatible clocks and unsupported image rotations fail explicitly. Metadata capture is limited to 64 MiB per recording.
+- The [GPMF](https://gopro.github.io/gpmf-parser/) reader requires per-frame camera orientation (`CORI`), gravity (`GRAV`) and shutter (`SHUT`), plus timestamped and calibrated `GYRO` and `ACCL`. Image orientation (`IORI`) can be absent, identity or a small rotation around the optical axis. The reader accounts for up to 10 degrees of in-camera roll. Other substantial rotations are unsupported. Frame channels may have up to two extra samples at the end. Corrupt fields, gaps within a channel, incompatible clocks and unsupported image rotations fail explicitly. Metadata capture is limited to 64 MiB per recording.
 - In the renderer's right/down/forward frame, inverse CORI carries camera rays into the recording's initial frame. Gravity sets up and corrects slow residual tilt. Heading follow uses incremental rotation near vertical where the projected front lens cannot determine yaw. The measured 10 ms timing adjustment applies only to the raw IMU used for motion diagnostics, gravity confidence and proxy row correction. The per-frame orientation and shutter stay on the video clock. Further camera modes and firmware versions need independent timing checks.
 
 ### Shutter timestamps
@@ -72,6 +72,14 @@ The usual tolerance is 1 ms relative to the frame clock anchored at the first `C
 - Every shutter packet has a continuous sample counter (`TSMP`). Shutter, camera orientation and gravity have equal row counts, including any extra rows at the end.
 
 `recording inspect` reports `max_shutter_alignment` only when this exception was used. Its `packets` field counts affected packets across the recording and `max_error_us` gives the largest absolute deviation in microseconds to two decimal places. Shot validation, preview and export include a warning for the recording. A larger or sustained offset still fails. Check the original file if this happens. Orientation, gravity and IMU checks are unchanged.
+
+### Early MAX exposure and orientation boundaries
+
+Some cameras record one more exposure and video frame than orientation and gravity samples. When `CORI`, `IORI` and `GRAV` all end exactly one frame early, the reader can use their common range. It reports `max_unoriented_tail_frames` of 1 in `recording inspect` and drops the final picture. The original file stays unchanged. Use the reported `frame_count` when trimming or seeking.
+
+This exception requires continuous counters on all four channels and at least three packets per channel. Each attitude channel must stay within one sample of the cumulative exposure count at each packet boundary and agree exactly before the final packet. In this case only, fewer than half the shutter packets may exceed 1 ms and at most three in a row. The 10 ms limit, first and last anchors, and strict orientation and gravity clocks still apply. The actual exposure values are preserved.
+
+With an orientation tail or significant in-camera roll, previews decode the original strips. A body-fixed LRV cannot establish the same image transform on these recordings. The combined Windows build also accepts `--encoder nvenc` on MP4 previews and exports and `--decoder nvdec` on exports.
 
 ## Reproduce the checks
 
