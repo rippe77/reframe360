@@ -1,7 +1,7 @@
 /// `reframe360 <noun> <verb> ...` (or `<noun>-<verb> ...`) runs one tool; `reframe360 mcp` serves them all to an agent.
 namespace reframe360
 
-pub const VERSION: str = "0.6.4"
+pub const VERSION: str = "0.6.5"
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     std.sys.Process.ignore_sigpipe()
@@ -25,10 +25,10 @@ priv fn normalise_args(args: Vec<str>) -> (Vec<str>, Option<str>) {
     if !is_group { return (args.clone(), .None) }
     if args.len() == 1 || args[1] == "-h" || args[1] == "--help" {
         let help = match noun {
-            "recording" => "reframe360 recording — discover and inspect raw 360° .insv/.lrv recordings\n\nSubcommands:\n  recording list <folder>        List paired recordings, colour profiles, thumbnails, and exported clips\n  recording scan <path> -o DIR   Fast adaptive contact sheets (horizon band by default, --full-sphere opt-in)\n  recording inspect <file>       Full-sphere grid/seam view or regional crop + IMU blur-spike diagnostics\n",
+            "recording" => "reframe360 recording — discover and inspect GoPro MAX .360 and Insta360 .insv/.lrv recordings\n\nSubcommands:\n  recording list <folder>        List paired recordings, colour profiles, thumbnails, and exported clips\n  recording scan <path> -o DIR   Fast adaptive contact sheets (horizon band by default, --full-sphere opt-in)\n  recording inspect <file>       Full-sphere grid/seam view or regional crop + IMU blur-spike diagnostics\n",
             "track" => "reframe360 track — create, refine, and inspect portable 3D spherical subject tracks\n\nSubcommands:\n  track create <file> --name N -o track.json --sightings [...]   Track a subject and verify crops\n  track correct <track.json> --recording <file> --sightings [...] Refine drift/lost frames\n  track inspect <track.json> --recording <file> -o sheet.jpg      Inspect crops and measured/lost intervals\n",
-            "shot" => "reframe360 shot — author, shift-left validate, and preview one editable shot.json\n\nSubcommands:\n  shot init <recording-or-clip>     Generate starter shot.json or extract embedded shot from a master clip\n  shot validate <shot.json | ->     Check optical contradictions, blur spikes, seam crossings, framing, cut handoff\n  shot preview <shot.json | -> -o   Render stills (.jpg) or fast proxy preview video (.mp4/.mov)\n",
-            _ => "reframe360 clip — export full-quality flat masters and inspect ANY flat .mp4/.mov video\n\nSubcommands:\n  clip export <shot.json | -> -o out.mov --color-grade ...   Full 8K export with post-export verification\n  clip inspect <video>                                       Probe bitrate, audio sync, scene cuts, repeated frames, focus drops\n  clip frames <video> -o DIR                                 Extract every frame (every=1) at native resolution by default\n",
+            "shot" => "reframe360 shot — author, shift-left validate, and preview one editable shot.json\n\nSubcommands:\n  shot init <recording-or-clip>     Generate starter shot.json or extract embedded shot from a master clip\n  shot validate <shot.json | ->     Check optical contradictions, blur spikes, seam crossings, framing, cut handoff\n  shot preview <shot.json | -> -o   Render stills (.jpg) or preview video (.mp4/.mov)\n",
+            _ => "reframe360 clip — export full-quality flat masters and inspect ANY flat .mp4/.mov video\n\nSubcommands:\n  clip export <shot.json | -> -o out.mov --color-grade ...   Full-quality export with post-export verification\n  clip inspect <video>                                       Probe bitrate, audio sync, scene cuts, repeated frames, focus drops\n  clip frames <video> -o DIR                                 Extract every frame (every=1) at native resolution by default\n",
         }
         return (args.clone(), .Some(help))
     }
@@ -64,8 +64,12 @@ priv fn run_command(raw_args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.F
         if tool.output_path() is .None && tool is .TrackInspect(_) { fail problem("add `-o track.jpg` to say where the verification sheet goes") }
         if tool.output_path() is .None && tool is .ShotPreview(_) { fail problem("add `-o preview.jpg` (stills) or `-o preview.mp4` (proxy video)") }
         if tool.output_path() is .None && tool is .ClipFrames(_) { fail problem("add `-o frames/` to say where the native-resolution frame images go") }
+        let last_progress = 0u64
         tool.run({ done, total =>
-            if shows_progress { let _ = try std.sys.Stdio.write_err_bytes("\r$done of $total frames") }
+            if shows_progress && done != last_progress {
+                let _ = try std.sys.Stdio.write_err_bytes("\r$done of $total frames")
+                last_progress = done
+            }
             true
         })?
     }

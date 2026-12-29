@@ -16,6 +16,9 @@ pub fn Shot.open(path: str, hold: Hold, follow_seconds: f64, grading: Grading) -
 pub fn Shot.open_with_options(path: str, hold: Hold, follow_seconds: f64, horizon_offset: HorizonOffset, lens_profile: LensProfile, grading: Grading) -> Shot needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
     if hold is .CameraHeading && !(follow_seconds > 0.0) { fail problem("`heading_smoothing_s` should be more than 0") }
     let clip = Clip.open(path)?
+    if clip.is_max() && !(lens_profile is .Auto) {
+        fail problem("GoPro MAX has already aligned the lenses. Use lens_profile auto for .360 recordings")
+    }
     let track = OrientationTrack.solve_with_offset(clip.recording, hold, follow_seconds, horizon_offset)
     let grade: Option<Grade> = match grading {
         .Look { path: table } => .Some(Grade.from_cube(table)?),
@@ -228,104 +231,106 @@ pub fn Shot.render_resolved(shot: Shot, resolved: ResolvedShot, start_frame: u64
             fail e
         },
     }
-    // Non-interpolated shots can use the same bounded pipeline as CameraPath.
-    // Move the existing view lists, including repeated frames and shutter subsamples.
-    if slow_count == 0 {
+    let total_frames = plans.len()
+    let run_result: Result<(), Problem> = if slow_count == 0 {
         let pictures: Vec<Vec<Exposure>> = []
         for plan in move plans {
             if plan is .Normal { exposures } { pictures.push(move exposures) }
         }
-        shot.read_and_draw(pictures, move reader, lens_px, width, height, move writer, report, output)?
-        return (0, vfi_warning)
-    }
-    let stitcher = Stitcher.new(shot.clip.lenses_with_profile(lens_px, shot.lens_profile))
-    let settle_frames = SEAM_SETTLE_SECONDS * shot.clip.frame_rate.per_second()
-    let light = Light.dark(width, height)
-    let rgb_out = blank_picture(width, height)
-    let rgb_a = blank_picture(width, height)
-    let rgb_b = blank_picture(width, height)
-    // Cache the two most recent decoded source frames (`cached_a`, `cached_b`) so consecutive slow-mo frames
-    // sharing `(frame_a, frame_b)` NEVER re-read or re-decode the same 8K source frame!
-    let buf_cur = std.bytes.Bytes.new()
-    let cur_num: i64 = -1
-    let buf_next = std.bytes.Bytes.new()
-    let next_num: i64 = -1
+        let light = std.sync.Mutex.new(Light.dark(width, height))
+        let drawn = try shot.draw_all(pictures, light, blank_picture(width, height), lens_px, mut reader, mut writer, report)
+        let _ = std.sync.Mutex.into_inner(move light)
+        drawn
+    } else {
+        let stitcher = shot.clip.stitcher(lens_px, shot.lens_profile)
+        let settle_frames = SEAM_SETTLE_SECONDS * shot.clip.frame_rate.per_second()
+        let light = Light.dark(width, height)
+        let rgb_out = blank_picture(width, height)
+        let rgb_a = blank_picture(width, height)
+        let rgb_b = blank_picture(width, height)
+        // Cache the two most recent decoded source frames (`cached_a`, `cached_b`) so consecutive slow-mo frames
+        // sharing `(frame_a, frame_b)` NEVER re-read or re-decode the same 8K source frame!
+        let buf_cur = std.bytes.Bytes.new()
+        let cur_num: i64 = -1
+        let buf_next = std.bytes.Bytes.new()
+        let next_num: i64 = -1
 
-    let run_result = try {
-        let vfi_opt: Option<VfiClient> = if slow_count > 0 && vfi_path is .Some(vp) { .Some(VfiClient.open(vp, width, height)?) } else { .None }
-        let loop_res = try {
-            for idx in 0..plans.len() {
-                match plans[idx] {
-                    .Normal { exposures } => {
-                        for ex in exposures {
-                            let f = ex.frame
-                            if f.to_i64() != cur_num {
-                                if f.to_i64() == next_num {
+        try {
+            let vfi_opt: Option<VfiClient> = if slow_count > 0 && vfi_path is .Some(vp) { .Some(VfiClient.open(vp, width, height)?) } else { .None }
+            let loop_res = try {
+                for idx in 0..plans.len() {
+                    match plans[idx] {
+                        .Normal { exposures } => {
+                            for ex in exposures {
+                                let f = ex.frame
+                                if f.to_i64() != cur_num {
+                                    if f.to_i64() == next_num {
+                                        std.mem.swap(mut buf_cur, mut buf_next)
+                                        cur_num = next_num
+                                        next_num = -1
+                                    } else {
+                                        reader.read(f, mut buf_cur)?
+                                        cur_num = f.to_i64()
+                                    }
+                                    stitcher.match_lenses(LensPictures { bytes: buf_cur.view_of(), lens_px }, settle_frames)
+                                }
+                                let recorded = LensPictures { bytes: buf_cur.view_of(), lens_px }
+                                stitcher.expose(recorded, ex.views, shot.clip.pose(shot.track, f), shot.grade, 1, mut light)
+                            }
+                            light.develop(mut rgb_out.slice_mut(0, rgb_out.len()))
+                            writer.add(rgb_out.view_of(), idx, report)?
+                        },
+                        .SlowMo { frame_a, frame_b, phase, views } => {
+                            // Ensure `buf_cur` holds `frame_a` and `buf_next` holds `frame_b`.
+                            if cur_num != frame_a.to_i64() {
+                                if next_num == frame_a.to_i64() {
                                     std.mem.swap(mut buf_cur, mut buf_next)
                                     cur_num = next_num
                                     next_num = -1
                                 } else {
-                                    reader.read(f, mut buf_cur)?
-                                    cur_num = f.to_i64()
+                                    reader.read(frame_a, mut buf_cur)?
+                                    cur_num = frame_a.to_i64()
                                 }
                                 stitcher.match_lenses(LensPictures { bytes: buf_cur.view_of(), lens_px }, settle_frames)
                             }
-                            let recorded = LensPictures { bytes: buf_cur.view_of(), lens_px }
-                            stitcher.expose(recorded, ex.views, shot.clip.pose(shot.track, f), shot.grade, 1, mut light)
-                        }
-                        light.develop(mut rgb_out.slice_mut(0, rgb_out.len()))
-                        writer.add(rgb_out.view_of())?
-                    },
-                    .SlowMo { frame_a, frame_b, phase, views } => {
-                        // Ensure `buf_cur` holds `frame_a` and `buf_next` holds `frame_b`.
-                        if cur_num != frame_a.to_i64() {
-                            if next_num == frame_a.to_i64() {
-                                std.mem.swap(mut buf_cur, mut buf_next)
-                                cur_num = next_num
-                                next_num = -1
-                            } else {
-                                reader.read(frame_a, mut buf_cur)?
-                                cur_num = frame_a.to_i64()
+                            if next_num != frame_b.to_i64() {
+                                reader.read(frame_b, mut buf_next)?
+                                next_num = frame_b.to_i64()
                             }
-                            stitcher.match_lenses(LensPictures { bytes: buf_cur.view_of(), lens_px }, settle_frames)
-                        }
-                        if next_num != frame_b.to_i64() {
-                            reader.read(frame_b, mut buf_next)?
-                            next_num = frame_b.to_i64()
-                        }
-                        // Render frame_a with adaptive virtual shutter views
-                        let rec_a = LensPictures { bytes: buf_cur.view_of(), lens_px }
-                        stitcher.expose(rec_a, views, shot.clip.pose(shot.track, frame_a), shot.grade, 1, mut light)
-                        light.develop(mut rgb_a.slice_mut(0, rgb_a.len()))
-                        // Render frame_b with the exact same virtual shutter views
-                        let rec_b = LensPictures { bytes: buf_next.view_of(), lens_px }
-                        stitcher.expose(rec_b, views, shot.clip.pose(shot.track, frame_b), shot.grade, 1, mut light)
-                        light.develop(mut rgb_b.slice_mut(0, rgb_b.len()))
-                        match move vfi_opt {
-                            .Some(client) => {
-                                let res = try client.interpolate(phase, rgb_a.view_of(), rgb_b.view_of(), mut rgb_out)
-                                vfi_opt = .Some(move client)
-                                res?
-                                writer.add(rgb_out.view_of())?
-                            },
-                            .None => {
-                                vfi_opt = .None
-                                writer.add(rgb_a.view_of())?
-                            },
-                        }
-                    },
+                            // Render frame_a with adaptive virtual shutter views
+                            let rec_a = LensPictures { bytes: buf_cur.view_of(), lens_px }
+                            stitcher.expose(rec_a, views, shot.clip.pose(shot.track, frame_a), shot.grade, 1, mut light)
+                            light.develop(mut rgb_a.slice_mut(0, rgb_a.len()))
+                            // Render frame_b with the exact same virtual shutter views
+                            let rec_b = LensPictures { bytes: buf_next.view_of(), lens_px }
+                            stitcher.expose(rec_b, views, shot.clip.pose(shot.track, frame_b), shot.grade, 1, mut light)
+                            light.develop(mut rgb_b.slice_mut(0, rgb_b.len()))
+                            match move vfi_opt {
+                                .Some(client) => {
+                                    let res = try client.interpolate(phase, rgb_a.view_of(), rgb_b.view_of(), mut rgb_out)
+                                    vfi_opt = .Some(move client)
+                                    res?
+                                    writer.add(rgb_out.view_of(), idx, report)?
+                                },
+                                .None => {
+                                    vfi_opt = .None
+                                    writer.add(rgb_a.view_of(), idx, report)?
+                                },
+                            }
+                        },
+                    }
+                    if !report(idx + 1) { fail render_stopped() }
                 }
-                if !report(idx + 1) { fail problem("the render was stopped, because nobody is waiting for it any more") }
             }
+            match move vfi_opt {
+                .Some(client) => VfiClient.close(move client),
+                .None => (),
+            }
+            loop_res?
         }
-        match move vfi_opt {
-            .Some(client) => VfiClient.close(move client),
-            .None => (),
-        }
-        loop_res?
     }
     FrameReader.close(move reader)
-    complete_video(move writer, run_result, output)?
+    complete_video(move writer, move run_result, output, total_frames, report)?
     (slow_count, vfi_warning)
 }
 
@@ -341,27 +346,17 @@ pub fn Shot.render(shot: Shot, path: CameraPath, shutter_angle: f64, sound: Soun
     let count = shot.length(path)
     let pictures = [shot.exposures(path, i, shutter_angle, width, height) for i in 0..count]
     let writer = VideoWriter.create(output, width, height, labels, shot.clip, path, sound is .Clip && path.keeps_time(), count)?
-    let frames: Vec<u64> = []
-    for exposures in pictures {
-        for exposure in exposures { if frames.is_empty() || frames[frames.len() - 1] != exposure.frame { frames.push(exposure.frame) } }
-    }
-    let lens_px = shot.clip.decode_size(finest(pictures))
-    let reader = FrameReader.open(shot.clip, frames, lens_px) catch {
-        e => {
-            let _ = VideoWriter.discard(move writer)
-            fail e
-        },
-    }
-    shot.read_and_draw(pictures, move reader, lens_px, width, height, move writer, report, output)?
+    let result = try shot.read_and_draw(pictures, shot.clip.decode_size(finest(pictures)), width, height, mut writer, report)
+    complete_video(move writer, move result, output, count, report)?
 }
 
-priv fn complete_video(move writer: VideoWriter, move result: Result<(), Problem>, output: str) needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+priv fn complete_video(move writer: VideoWriter, move result: Result<(), Problem>, output: str, done: u64, report: u64 -> bool) needs { std.sys.Process, std.sys.Fs } fails { Problem } {
     match result {
         .Err(e) => {
             if VideoWriter.discard(move writer) is .Some(reason) { fail problem("cannot write $output: $reason") }
             fail e
         },
-        .Ok(_) => VideoWriter.finish(move writer)?,
+        .Ok(_) => VideoWriter.finish(move writer, done, report)?,
     }
 }
 
@@ -374,131 +369,17 @@ priv fn finest(pictures: [Vec<Exposure>]) -> f64 {
     finest
 }
 
-/// Return the only RGB48 buffer to the renderer even if FFmpeg stopped reading.
-priv struct WriteReply {
-    picture: std.bytes.Bytes
-    result: Result<(), Problem>
-}
-
-/// A dedicated thread owns FFmpeg for the whole shot. Pipe waits can then finish
-/// while the task pool is busy stitching the next frame.
-priv linear struct WriteWorker {
-    writer: VideoWriter
-    incoming: std.sync.Channel<std.bytes.Bytes>
-    replies: std.sync.Sink<WriteReply>
-}
-
-priv fn WriteWorker.run(move job: WriteWorker) -> VideoWriter needs { std.sys.Process } {
-    let WriteWorker { writer, incoming, replies } = move job
-    loop {
-        let picture = incoming.recv() catch { std.sync.ChannelClosed => break, }
-        let result = try writer.add(picture.view_of())
-        if replies.send(WriteReply { picture: move picture, result: move result }) is .Err(_) { break }
+priv fn Shot.read_and_draw(shot: Shot, pictures: [Vec<Exposure>], lens_px: u64, width: u64, height: u64, mut writer: VideoWriter, report: u64 -> bool) needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+    let frames: Vec<u64> = []
+    for exposures in pictures {
+        for exposure in exposures { if frames.is_empty() || frames[frames.len() - 1] != exposure.frame { frames.push(exposure.frame) } }
     }
-    replies.close()
-    std.sync.Sink.release(move replies)
-    std.sync.Channel.release(move incoming)
-    move writer
-}
-
-/// Exactly one request may be outstanding. Move the buffer back before developing
-/// the next picture so memory use stays independent of the length of the clip.
-priv linear struct WriteLink {
-    requests: std.sync.Sink<std.bytes.Bytes>
-    done: std.sync.Channel<WriteReply>
-    pid: u32
-}
-
-priv fn WriteLink.submit(link: WriteLink, mut picture: std.bytes.Bytes) fails { Problem } {
-    let outgoing = std.mem.replace(mut picture, std.bytes.Bytes.new())
-    if link.requests.send(move outgoing) is .Err(_) { fail problem("the output thread has stopped, check the video encoder") }
-}
-
-/// Return false while FFmpeg is still busy so the caller can poll for cancellation.
-priv fn WriteLink.poll(link: WriteLink, mut picture: std.bytes.Bytes) -> bool fails { Problem } {
-    let response = link.done.recv_timeout(WRITER_POLL_NS)
-    match move response {
-        .Ok(reply) => {
-            let WriteReply { picture: returned, result } = move reply
-            picture = move returned
-            result?
-            true
-        },
-        .Err(reason) => {
-            if reason is .Closed { fail problem("the output thread stopped before it finished the frame") }
-            false
-        },
-    }
-}
-
-priv fn WriteLink.wait(link: WriteLink, mut picture: std.bytes.Bytes, done: u64, report: u64 -> bool) needs { std.sys.Process } fails { Problem } {
-    let polls = 0u64
-    while !link.poll(mut picture)? {
-        polls += 1
-        link.check_wait(polls, report(done))?
-    }
-}
-
-/// Only the caller closes and reaps this child, after joining the worker. Keep the
-/// wait bound per frame so a long export never runs into a whole-process timeout.
-priv fn WriteLink.check_wait(link: WriteLink, polls: u64, awaited: bool) needs { std.sys.Process } fails { Problem } {
-    if writer_stop_reason(polls, awaited) is .Some(reason) {
-        let _ = try std.sys.Process.kill(link.pid.to_u64(), std.sys.SIGKILL)
-        fail problem(reason.clone())
-    }
-}
-
-priv fn writer_stop_reason(polls: u64, awaited: bool) -> Option<str> {
-    if !awaited { return .Some("the render was stopped, because nobody is waiting for it any more") }
-    if polls >= 120_000_000_000 / WRITER_POLL_NS {
-        return .Some("ffmpeg did not accept a frame within two minutes. Check the encoder and output disk")
-    }
-    .None
-}
-
-priv fn Shot.read_and_draw(shot: Shot, pictures: [Vec<Exposure>], move reader: FrameReader, lens_px: u64, width: u64, height: u64, move writer: VideoWriter, report: u64 -> bool, output: str) needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
-    let pid = writer.pid()
-    let incoming = std.sync.Channel.new<std.bytes.Bytes>(1)
-    let done = std.sync.Channel.new<WriteReply>(1)
-    let requests = incoming.sink()
-    let job = WriteWorker { writer: move writer, incoming: move incoming, replies: done.sink() }
-    let started = provide { std.sys.Threads.Live } {
-        std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("VideoWriter") }, { move worker => WriteWorker.run(move worker) })
-    }
-    match move started {
-        .Err(err) => {
-            let std.sys.Thread.SpawnError { arg, error } = move err
-            let WriteWorker { writer: unused, incoming: pending, replies } = move arg
-            std.sync.Sink.release(move requests)
-            std.sync.Sink.release(move replies)
-            std.sync.Channel.release(move pending)
-            std.sync.Channel.release(move done)
-            FrameReader.close(move reader)
-            let _ = VideoWriter.discard(move unused)
-            fail problem("cannot start the output thread (${error.kind}), check available memory and system thread limits")
-        },
-        .Ok(handle) => {
-            let light = std.sync.Mutex.new(Light.dark(width, height))
-            let link = WriteLink { requests: move requests, done: move done, pid }
-            let drawn = try shot.draw_all(pictures, light, blank_picture(width, height), lens_px, mut reader, link, report)
-            let WriteLink { requests: tx, done: rx, pid: _ } = move link
-            tx.close()
-            std.sync.Sink.release(move tx)
-            std.sync.Channel.release(move rx)
-            let _ = std.sync.Mutex.into_inner(move light)
-            FrameReader.close(move reader)
-            let finished_writer = std.sys.Thread.join(move handle)
-            if drawn is .Ok(_) {
-                finished_writer.await_output(pictures.len(), report) catch {
-                    e => {
-                        let _ = VideoWriter.discard(move finished_writer)
-                        fail e
-                    },
-                }
-            }
-            complete_video(move finished_writer, drawn, output)?
-        },
-    }
+    let reader = FrameReader.open(shot.clip, frames, lens_px)?
+    let light = std.sync.Mutex.new(Light.dark(width, height))
+    let drawn = try shot.draw_all(pictures, light, blank_picture(width, height), lens_px, mut reader, mut writer, report)
+    let _ = std.sync.Mutex.into_inner(move light)
+    FrameReader.close(move reader)
+    drawn?
 }
 
 /// Keep the current decoded frame through a freeze and at the end of the shot.
@@ -508,14 +389,15 @@ pub fn next_source_frame(pictures: [Vec<Exposure>], done: u64, part: u64) -> u64
     pictures[done][part].frame
 }
 
-/// While one exposure is drawn, the picture before it is written and the next frame is read.
-priv fn Shot.draw_all(shot: Shot, pictures: [Vec<Exposure>], light: std.sync.Mutex<Light>, move finished: std.bytes.Bytes, lens_px: u64, mut reader: FrameReader, link: WriteLink, report: u64 -> bool) needs { std.tasks.Tasks, std.sys.Process } fails { Problem } {
-    let stitcher = Stitcher.new(shot.clip.lenses_with_profile(lens_px, shot.lens_profile))
+/// While one exposure is drawn, the next distinct source frame is prefetched.
+/// Finished pictures are written synchronously so cancellation and backpressure stay direct.
+priv fn Shot.draw_all(shot: Shot, pictures: [Vec<Exposure>], light: std.sync.Mutex<Light>, move finished: std.bytes.Bytes, lens_px: u64, mut reader: FrameReader, mut writer: VideoWriter, report: u64 -> bool) needs { std.tasks.Tasks, std.sys.Process } fails { Problem } {
+    if pictures.is_empty() { return }
+    let stitcher = shot.clip.stitcher(lens_px, shot.lens_profile)
     let settle_frames = SEAM_SETTLE_SECONDS * shot.clip.frame_rate.per_second()
     let frame = std.bytes.Bytes.new()
     let next_frame = std.bytes.Bytes.new()
     let is_new_frame = true
-    let is_finished = false
     let done: u64 = 0
     let part: u64 = 0
     reader.read(pictures[0][0].frame, mut frame)?
@@ -524,27 +406,21 @@ priv fn Shot.draw_all(shot: Shot, pictures: [Vec<Exposure>], light: std.sync.Mut
         let is_last_part = part + 1 == pictures[done].len()
         let next = next_source_frame(pictures, done, part)
         if is_new_frame { stitcher.match_lenses(LensPictures { bytes: frame.view_of(), lens_px }, settle_frames) }
-        if is_finished { link.submit(mut finished)? }
         scope {
             let drawing = fork { shot.draw(stitcher, LensPictures { bytes: frame.view_of(), lens_px }, exposure, light) }
             let read: Result<(), Problem> = if next != exposure.frame { try reader.read(next, mut next_frame) } else { .Ok(()) }
             std.tasks.Task.join_ok(move drawing)
-            if is_finished { link.wait(mut finished, done, report)? }
             read?
         }
         is_new_frame = next != exposure.frame
         if is_new_frame { std.mem.swap(mut frame, mut next_frame) }
-        is_finished = is_last_part
         part += 1
-        if is_finished {
+        if is_last_part {
             develop(light, mut finished)
+            writer.add(finished.view_of(), done, report)?
             done += 1
             part = 0
-            if !report(done) { fail problem("the render was stopped, because nobody is waiting for it any more") }
-            if done == pictures.len() {
-                link.submit(mut finished)?
-                link.wait(mut finished, done, report)?
-            }
+            if !report(done) { fail render_stopped() }
         }
     }
 }
@@ -564,17 +440,23 @@ pub fn Shot.stills(shot: Shot, pictures: [Exposure], width: u64, height: u64) ->
     let finest: f64 = 0.0
     for picture in pictures { finest = finest.max(picture.views[0].pixels_per_degree()) }
     let lens_px = shot.clip.decode_size(finest)
-    let stitcher = Stitcher.new(shot.clip.lenses_with_profile(lens_px, shot.lens_profile))
+    let stitcher = shot.clip.stitcher(lens_px, shot.lens_profile)
     let light = Light.dark(width * 2, height * 2)
     let stills: Vec<Vec<u8>> = []
-    for frame in read_single_frames(shot.clip, [picture.frame for picture in pictures], lens_px)? {
-        let recorded = LensPictures { bytes: frame, lens_px }
-        let picture = pictures[stills.len()]
-        let twice_as_fine = blank_picture(width * 2, height * 2)
-        stitcher.match_lenses(recorded, 1.0)
-        stitcher.expose(recorded, picture.views, shot.clip.pose(shot.track, picture.frame), shot.grade, 2, mut light)
-        light.develop(mut twice_as_fine.slice_mut(0, twice_as_fine.len()))
-        stills.push(averaged_by_twos(twice_as_fine.view_of(), width))
+    // A MAX frame is always 31.5 MiB. Release it before seeking the next still.
+    let batch = if shot.clip.is_max() { 1u64 } else { pictures.len() }
+    while stills.len() < pictures.len() {
+        let stop = std.num.min(stills.len() + batch, pictures.len())
+        let frames = [picture.frame for picture in pictures[stills.len()..stop]]
+        for frame in read_single_frames(shot.clip, frames, lens_px)? {
+            let recorded = LensPictures { bytes: frame, lens_px }
+            let picture = pictures[stills.len()]
+            let twice_as_fine = blank_picture(width * 2, height * 2)
+            stitcher.match_lenses(recorded, 1.0)
+            stitcher.expose(recorded, picture.views, shot.clip.pose(shot.track, picture.frame), shot.grade, 2, mut light)
+            light.develop(mut twice_as_fine.slice_mut(0, twice_as_fine.len()))
+            stills.push(averaged_by_twos(twice_as_fine.view_of(), width))
+        }
     }
     stills
 }
@@ -592,33 +474,4 @@ priv fn averaged_by_twos(rgb48: [u8], width: u64) -> Vec<u8> {
         }
     }
     halved
-}
-
-test "an encoder error returns the frame buffer and reaches the renderer" {
-    let incoming = std.sync.Channel.new<std.bytes.Bytes>(1)
-    let done = std.sync.Channel.new<WriteReply>(1)
-    let replies = done.sink()
-    let link = WriteLink { requests: incoming.sink(), done: move done, pid: 0 }
-    let picture = std.bytes.Bytes.from_vec([1u8, 2u8, 3u8])
-    assert (try link.submit(mut picture)) is .Ok(_)
-    assert picture.len() == 0
-    let returned = incoming.recv() ?? std.bytes.Bytes.new()
-    assert replies.send(WriteReply { picture: move returned, result: .Err(problem("encoder error")) }) is .Ok(_)
-    let result = try link.poll(mut picture)
-    assert result is .Err(e) && e.message == "encoder error"
-    assert picture.len() == 3 && picture.view_of()[1] == 2u8
-    replies.close()
-    assert (try link.poll(mut picture)) is .Err(_)
-    let WriteLink { requests: tx, done: rx, pid: _ } = move link
-    std.sync.Sink.release(move tx)
-    std.sync.Sink.release(move replies)
-    std.sync.Channel.release(move incoming)
-    std.sync.Channel.release(move rx)
-}
-
-test "cancellation interrupts a pending write before the per-frame timeout" {
-    assert writer_stop_reason(1, true) is .None
-    assert writer_stop_reason(1, false) is .Some(message) && message.contains("stopped")
-    assert writer_stop_reason(119_000_000_000 / WRITER_POLL_NS, true) is .None
-    assert writer_stop_reason(120_000_000_000 / WRITER_POLL_NS, true) is .Some(reason) && reason.contains("ffmpeg")
 }

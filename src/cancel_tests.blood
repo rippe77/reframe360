@@ -1,0 +1,53 @@
+namespace reframe360
+
+test "cancelling before publishing preserves an existing master and deletes the staged file" {
+    provide { std.sys.MemFs } {
+        let master = "master.mov"
+        let staged = "master.mov.staging.mov"
+        std.sys.Fs.write(master, std.bytes.of_str("existing master"))?
+        std.sys.Fs.write(staged, std.bytes.of_str("new staged render"))?
+        let outcome = try publish_file(staged, master, { => false })
+        assert outcome is .Err(e) && e.message.contains("stopped")
+        assert std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded(master, 1024)?.view_of()) == "existing master"
+        assert !(std.sys.Fs.exists(staged)?)
+    }
+}
+
+test "publishing while still awaited atomically replaces the destination" {
+    provide { std.sys.MemFs } {
+        let master = "master.mov"
+        let staged = "master.mov.staging.mov"
+        std.sys.Fs.write(master, std.bytes.of_str("existing master"))?
+        std.sys.Fs.write(staged, std.bytes.of_str("new verified render"))?
+        publish_file(staged, master, { => true })?
+        assert std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded(master, 1024)?.view_of()) == "new verified render"
+        assert !(std.sys.Fs.exists(staged)?)
+    }
+}
+
+test "progress notifications skip zero and suppress duplicate polls at the same frame" {
+    assert !should_report_progress(.None, 0, 30)
+    assert !should_report_progress(.None, 5, 30)
+    assert should_report_progress(.None, 10, 30)
+    assert !should_report_progress(.Some(10), 10, 30)
+    assert should_report_progress(.Some(20), 30, 30)
+    assert !should_report_progress(.Some(30), 30, 30)
+    assert should_report_progress(.None, 1, 1)
+    assert !should_report_progress(.Some(1), 1, 1)
+}
+
+test "a stalled export verification read stops promptly when cancelled" {
+    provide { std.sys.SystemProcess } {
+        let args: Vec<str> = if std.os.target() is .Windows {
+            ["cmd.exe", "/C", "ping -n 6 127.0.0.1 >nul"]
+        } else {
+            ["sh", "-c", "sleep 5"]
+        }
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+        let child = std.sys.spawn_stdout_raw(raw_command(args), options)?
+        let buf = std.bytes.Bytes.new()
+        let outcome = try read_scan_chunk(mut child, mut buf, 50_000_000, 10, 10, { _, _ => false })
+        std.sys.ReadPipeChild.abort(move child)
+        assert outcome is .Err(e) && e.message.contains("stopped")
+    }
+}

@@ -43,8 +43,9 @@ priv fn last_line(text: str) -> str {
 /// Share the CPUs with stitching and encoding. Proxies and batches of stills can
 /// already have several FFmpeg processes running at once.
 pub fn decode_filter_threads(track_per_lens: bool, frames: u64, scanning: bool, cpus: u64) -> u64 {
-    if !track_per_lens || frames < 2 || scanning { return 1 }
-    std.num.min(6, std.num.max(1, cpus / 2))
+    // On four logical CPUs a second filter thread competes with stitching and encoding.
+    if !track_per_lens || frames < 2 || scanning || cpus <= 4 { return 1 }
+    std.num.min(6, cpus / 2)
 }
 
 /// The command that prints some frames, in order, each as the bytes of a `LensPictures`. Seeking to half a frame before the
@@ -63,7 +64,8 @@ pub fn VideoDecoder.backend(choice: VideoDecoder, use_videotoolbox: bool) -> str
 }
 
 priv fn decode_selected(clip: Clip, frames: [u64], lens_px: u64, chosen: str, scanning: bool) -> std.sys.RawCommand needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let on_video_hardware = (clip.track_per_lens || scanning) && std.os.target() is .MacOs
+    let max_proxy = clip.max_lrv is .Some(_)
+    let on_video_hardware = !max_proxy && (clip.track_per_lens || scanning) && std.os.target() is .MacOs
     let filter_threads = if std.os.target() is .Windows {
         let cpus = std.num.parse_u64(std.sys.Env.var("NUMBER_OF_PROCESSORS") ?? "") ?? 1
         decode_filter_threads(clip.track_per_lens, frames.len(), scanning, cpus)
@@ -80,7 +82,13 @@ priv fn decode_selected(clip: Clip, frames: [u64], lens_px: u64, chosen: str, sc
     if first > 0 { args.append_move(["-ss", "${clip.time_of(first) - 0.5 * clip.time_of(1)}"]) }
     let front = clip.recording.front_track
     let filter = "[0:v:0]$chosen"
-    if backend != "software" {
+    if max_proxy {
+        args.push("-xerror")
+    } else if clip.is_max() {
+        // A MAX stores two EAC strips, not square lenses. Never extend the shorter strip.
+        let fetch = if backend != "software" { "$chosen,hwdownload,format=nv12" } else { chosen }
+        filter = "[0:v:0]$fetch[top];[0:v:1]$fetch[bottom];[top][bottom]vstack=shortest=1"
+    } else if backend != "software" {
         let fetch = "$chosen,hwdownload,format=${if clip.is_10_bit { "p010le" } else { "nv12" }}"
         filter = if clip.track_per_lens {
             "[0:v:$front]$fetch[front];[0:v:${1 - front}]$fetch[back];[front][back]hstack"
@@ -88,11 +96,16 @@ priv fn decode_selected(clip: Clip, frames: [u64], lens_px: u64, chosen: str, sc
     } else if clip.track_per_lens {
         filter = "[0:v:$front]$chosen[front];[0:v:${1 - front}]$chosen[back];[front][back]hstack"
     }
-    if lens_px != clip.lens_px { filter.push(",scale=${lens_px * 2}:$lens_px:flags=area") }
-    if !clip.is_limited_bt709 { filter.push(",scale=out_range=tv:out_color_matrix=bt709") }
+    if !max_proxy && lens_px != clip.lens_px { filter.push(",scale=${lens_px * 2}:$lens_px:flags=area") }
+    if max_proxy {
+        // Some AVC tracks report limited range in the container and full range in decoded frames.
+        filter.push(",scale=in_range=auto:out_range=tv:in_color_matrix=bt709:out_color_matrix=bt709")
+    } else if clip.is_max() && !clip.is_limited_bt709 {
+        filter.push(",scale=in_range=pc:out_range=tv:in_color_matrix=bt709:out_color_matrix=bt709")
+    } else if !clip.is_limited_bt709 { filter.push(",scale=out_range=tv:out_color_matrix=bt709") }
     filter.push(",format=p010le")
     args.append_move([
-        "-i", clip.path.clone(), "-filter_complex", filter, "-frames:v", "${frames.len()}", "-fps_mode", "passthrough",
+        "-i", clip.video_path(), "-filter_complex", filter, "-frames:v", "${frames.len()}", "-fps_mode", "passthrough",
         "-thread_queue_size", "1", "-f", "rawvideo", "-",
     ])
     raw_command(args)
@@ -151,16 +164,17 @@ priv fn raw_command(args: [str]) -> std.sys.RawCommand { std.sys.RawCommand.new(
 pub fn read_single_frames(clip: Clip, frames: [u64], lens_px: u64) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let commands = [decode_command(clip, [frame], lens_px) for frame in frames]
     let times = [clip.time_of(frame) for frame in frames]
-    read_pictures(commands, if clip.track_per_lens { 1 } else { 4 }, lens_pictures_bytes(lens_px), clip.path, times)?
+    read_pictures(commands, if clip.track_per_lens { 1 } else { 4 }, clip.picture_bytes(lens_px), clip.video_path(), times, clip.max_lrv is .Some(_))?
 }
 
-priv fn read_pictures(commands: Vec<std.sys.RawCommand>, at_once: u64, picture_bytes: u64, path: str, times: [f64]) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+priv fn read_pictures(commands: Vec<std.sys.RawCommand>, at_once: u64, picture_bytes: u64, path: str, times: [f64], max_proxy: bool) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let done = std.sys.run_bytes_batch(commands, at_once) catch {
         std.sys.IoError { kind, .. } => fail could_not_start(ffmpeg_path(), kind),
     }
     let pictures: Vec<Vec<u8>> = []
     for output in move done {
-        if output.stdout.len() != picture_bytes {
+        if output.stdout.len() != picture_bytes || (max_proxy && !(output.status is .Code(0))) {
+            if max_proxy { fail max_lrv_decode_problem() }
             fail problem("the frame at ${hundredths(times[pictures.len()])} s of $path could not be read: ${last_line(std.text.from_utf8_lossy(output.stderr))}")
         }
         pictures.push(output.stdout)
@@ -169,7 +183,7 @@ priv fn read_pictures(commands: Vec<std.sys.RawCommand>, at_once: u64, picture_b
 }
 
 /// Decodes some frames of a clip, in order, each as the bytes of a `LensPictures`.
-pub linear struct FrameReader { priv ffmpeg: std.sys.ReadPipeChild, priv frame_bytes: u64, priv read_ahead: std.bytes.Bytes, priv coming: Vec<u64>, priv done: u64, priv frame_seconds: f64, priv decoder: VideoDecoder }
+pub linear struct FrameReader { priv ffmpeg: std.sys.ReadPipeChild, priv frame_bytes: u64, priv read_ahead: std.bytes.Bytes, priv coming: Vec<u64>, priv done: u64, priv frame_seconds: f64, priv max_proxy: bool, priv decoder: VideoDecoder }
 
 pub fn FrameReader.open(clip: Clip, wanted: [u64], lens_px: u64) -> FrameReader needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let coming = handed_over(wanted)
@@ -195,7 +209,7 @@ priv fn FrameReader.start(clip: Clip, command: std.sys.RawCommand, move coming: 
     let ffmpeg = std.sys.spawn_stdout_raw(command, options) catch {
         std.sys.IoError { kind, .. } => fail could_not_start(ffmpeg_path(), kind),
     }
-    FrameReader { ffmpeg, frame_bytes: lens_pictures_bytes(lens_px), read_ahead: std.bytes.Bytes.new(), coming, done: 0, frame_seconds: clip.time_of(1), decoder: clip.decoder }
+    FrameReader { ffmpeg, frame_bytes: clip.picture_bytes(lens_px), read_ahead: std.bytes.Bytes.new(), coming, done: 0, frame_seconds: clip.time_of(1), max_proxy: clip.max_lrv is .Some(_), decoder: clip.decoder }
 }
 
 /// Fills `frame` with the frame of that number, one of those wanted. They can only be read in order.
@@ -214,6 +228,7 @@ priv fn FrameReader.next(mut reader: FrameReader, mut frame: std.bytes.Bytes) ne
             std.sys.IoError { kind, .. } => fail problem("reading frames from ffmpeg failed: $kind"),
         }
         if got == 0 {
+            if reader.max_proxy { fail max_lrv_decode_problem() }
             let at_s = hundredths(reader.coming[reader.done].to_f64() * reader.frame_seconds)
             if reader.decoder is .Nvdec {
                 fail problem("NVDEC returned no complete frame at $at_s s. Check the recording, NVIDIA GPU and driver, and FFmpeg NVDEC support, or retry with `--decoder software`")
@@ -230,7 +245,7 @@ priv fn FrameReader.next(mut reader: FrameReader, mut frame: std.bytes.Bytes) ne
 }
 
 pub fn FrameReader.close(move reader: FrameReader) needs { std.sys.Process } {
-    let FrameReader { ffmpeg, frame_bytes: _, read_ahead: _, coming: _, done: _, frame_seconds: _, decoder: _ } = move reader
+    let FrameReader { ffmpeg, frame_bytes: _, read_ahead: _, coming: _, done: _, frame_seconds: _, max_proxy: _, decoder: _ } = move reader
     std.sys.ReadPipeChild.abort(move ffmpeg)
 }
 
@@ -248,7 +263,14 @@ pub struct Labels {
 
 /// Encodes a picture and the clip's own sound, or silence. The file
 /// appears under its name only once it is complete.
-pub linear struct VideoWriter { priv ffmpeg: std.sys.PipeChild, priv unfinished: str, priv finished: str, priv has_stopped: bool }
+pub linear struct VideoWriter { priv ffmpeg: std.sync.Mutex<std.sys.IoChild>, priv unfinished: str, priv finished: str, priv has_stopped: bool }
+
+priv fn spawn_encoder(move args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    std.sys.spawn_io(command(ffmpeg_path(), move args), options) catch {
+        std.sys.IoError { kind, .. } => fail could_not_start(ffmpeg_path(), kind),
+    }
+}
 
 /// Encoder settings belong to a single render, keeping shot files portable between machines.
 pub struct Mp4Options {
@@ -436,9 +458,7 @@ pub fn VideoWriter.create_for_shot(path: str, width: u64, height: u64, labels: L
     }
     args.append_move(move codec)
     args.push(unfinished.clone())
-    let ffmpeg = std.sys.spawn_stdin(command(ffmpeg_path(), move args)) catch {
-        std.sys.IoError { kind, .. } => fail could_not_start(ffmpeg_path(), kind),
-    }
+    let ffmpeg = std.sync.Mutex.new(spawn_encoder(move args)?)
     VideoWriter { ffmpeg, unfinished, finished: path.clone(), has_stopped: false }
 }
 
@@ -465,56 +485,104 @@ pub fn VideoWriter.create(path: str, width: u64, height: u64, labels: Labels, cl
     ]
     args.append_move(move codec)
     args.push(unfinished.clone())
-    let ffmpeg = std.sys.spawn_stdin(command(ffmpeg_path(), move args)) catch {
-        std.sys.IoError { kind, .. } => fail could_not_start(ffmpeg_path(), kind),
-    }
+    let ffmpeg = std.sync.Mutex.new(spawn_encoder(move args)?)
     VideoWriter { ffmpeg, unfinished, finished: path.clone(), has_stopped: false }
 }
 
-pub fn VideoWriter.add(mut writer: VideoWriter, rgb48: [u8]) needs { std.sys.Process } fails { Problem } {
-    std.sys.PipeChild.write_all(mut writer.ffmpeg, rgb48) catch {
-        std.sys.IoError { kind, .. } => {
+pub const WRITER_POLL_NS: u64 = 250_000_000
+pub const WRITER_FRAME_TIMEOUT_NS: u64 = 120_000_000_000
+
+pub fn render_stopped() -> Problem { problem("the render was stopped, because nobody is waiting for it any more") }
+
+pub fn writer_stop_reason(polls: u64, still_waiting: bool) -> Option<str> {
+    writer_stop_reason_with_limit(polls, WRITER_FRAME_TIMEOUT_NS / WRITER_POLL_NS, still_waiting)
+}
+
+priv fn writer_stop_reason_with_limit(polls: u64, limit_polls: u64, still_waiting: bool) -> Option<str> {
+    if !still_waiting { return .Some("the render was stopped, because nobody is waiting for it any more") }
+    if polls >= limit_polls {
+        return .Some("ffmpeg did not accept a frame within two minutes. Check the encoder and output disk")
+    }
+    .None
+}
+
+/// Writes all of `bytes` to `child`'s stdin, polling `still_waiting` every `poll_ns` while blocked
+/// and cancelling the task scope on caller cancellation or per-write timeout.
+pub fn write_interruptible(
+    child: std.sync.Mutex<std.sys.IoChild>,
+    bytes: [u8],
+    poll_ns: u64,
+    limit_polls: u64,
+    still_waiting: () -> bool,
+) -> Result<(), std.sys.IoError> needs { std.tasks.Tasks } fails { Problem } {
+    let stop_reason: Option<str> = .None
+    let write_res: Result<(), std.sys.IoError> = scope {
+        let finished_write = std.sync.WaitFlag.new()
+        let writing = fork {
+            let res = child.with { mut io => try std.sys.IoChild.write_all(mut io, bytes) }
+            finished_write.notify_all()
+            res
+        }
+        let polls: u64 = 0
+        while !finished_write.wait_timeout(poll_ns) {
+            polls += 1
+            if writer_stop_reason_with_limit(polls, limit_polls, still_waiting()) is .Some(reason) {
+                stop_reason = .Some(reason)
+                std.tasks.scope_token().cancel()
+                break
+            }
+        }
+        std.tasks.Task.join_ok(move writing)
+    }
+    if stop_reason is .Some(reason) { fail problem(reason) }
+    write_res
+}
+
+pub fn VideoWriter.add(mut writer: VideoWriter, rgb48: [u8], done: u64, report: u64 -> bool) needs { std.tasks.Tasks, std.sys.Process } fails { Problem } {
+    match write_interruptible(writer.ffmpeg, rgb48, WRITER_POLL_NS, WRITER_FRAME_TIMEOUT_NS / WRITER_POLL_NS, { => report(done) })? {
+        .Ok(_) => (),
+        .Err(std.sys.IoError { kind, .. }) => {
             writer.has_stopped = true
             fail problem("ffmpeg stopped accepting frames: $kind")
         },
     }
 }
 
-pub const WRITER_POLL_NS: u64 = 250_000_000
-
-pub fn VideoWriter.pid(writer: VideoWriter) -> u32 { std.sys.PipeChild.pid(writer.ffmpeg) }
-
-/// Give FFmpeg EOF and drain it while it finalises the container. Large MP4
-/// fast-start moves may take a long time, so keep accepting cancellation.
-pub fn VideoWriter.await_output(mut writer: VideoWriter, done: u64, report: u64 -> bool) needs { std.sys.Process } fails { Problem } {
-    std.sys.PipeChild.close_stdin(mut writer.ffmpeg)
-    let out = std.bytes.Bytes.new()
-    loop {
-        let n = std.sys.PipeChild.read_within(mut writer.ffmpeg, mut out, WRITER_POLL_NS) catch {
-            std.sys.IoError { kind: .TimedOut, .. } => {
-                if !report(done) { fail problem("the render was stopped, because nobody is waiting for it any more") }
-                continue
-            },
-            std.sys.IoError { kind, .. } => fail problem("could not wait for ffmpeg to finish ($kind). Check the encoder and output disk"),
-        }
-        if n == 0 { break }
-        out.clear()
+pub fn VideoWriter.finish(move writer: VideoWriter, done: u64, report: u64 -> bool) needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let VideoWriter { ffmpeg: wrapped, unfinished, finished, has_stopped: _ } = move writer
+    let ffmpeg = std.sync.Mutex.into_inner(move wrapped)
+    if !report(done) {
+        std.sys.IoChild.abort(move ffmpeg)
+        let _ = try std.sys.Fs.remove(unfinished)
+        fail render_stopped()
     }
-}
-
-pub fn VideoWriter.finish(move writer: VideoWriter) needs { std.sys.Process, std.sys.Fs } fails { Problem } {
-    let VideoWriter { ffmpeg, unfinished, finished, has_stopped: _ } = move writer
-    let done = std.sys.PipeChild.close(move ffmpeg) catch {
+    std.sys.IoChild.close_stdin(mut ffmpeg)
+    loop {
+        let exited = std.sys.IoChild.wait_within(mut ffmpeg, WRITER_POLL_NS) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.IoChild.abort(move ffmpeg)
+                let _ = try std.sys.Fs.remove(unfinished)
+                fail problem("ffmpeg did not finish: $kind")
+            },
+        }
+        if exited is .Some(_) { break }
+        if !report(done) {
+            std.sys.IoChild.abort(move ffmpeg)
+            let _ = try std.sys.Fs.remove(unfinished)
+            fail render_stopped()
+        }
+    }
+    let output = std.sys.IoChild.close(move ffmpeg) catch {
         std.sys.IoError { kind, .. } => {
             let _ = try std.sys.Fs.remove(unfinished)
             fail problem("ffmpeg did not finish: $kind")
         },
     }
-    if !(done.status is .Code(0)) {
+    if !(output.status is .Code(0)) {
         let _ = try std.sys.Fs.remove(unfinished)
-        fail problem("ffmpeg could not write $finished: ${encoder_error(done.stderr)}")
+        fail problem("ffmpeg could not write $finished: ${encoder_error(output.stderr)}")
     }
-    put_in_place(unfinished, finished)?
+    publish_file(unfinished, finished, { => report(done) })?
 }
 
 pub fn make_folder_for(path: str) needs { std.sys.Fs } fails { Problem } {
@@ -523,22 +591,40 @@ pub fn make_folder_for(path: str) needs { std.sys.Fs } fails { Problem } {
     std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { kind, .. } => fail problem("cannot create the folder $folder: $kind") }
 }
 
-pub fn put_in_place(unfinished: str, finished: str) needs { std.sys.Fs } fails { Problem } {
-    std.sys.Fs.rename(unfinished, finished) catch {
-        std.sys.IoError { kind, .. } => fail problem("cannot put the finished video at $finished: $kind"),
+/// Atomically moves `unfinished` into `finished` only if the caller is still waiting.
+/// Removes `unfinished` and fails if cancelled or if the rename fails.
+pub fn publish_file(unfinished: str, finished: str, still_waiting: () -> bool) needs { std.sys.Fs } fails { Problem } {
+    if !still_waiting() {
+        if unfinished != finished { let _ = try std.sys.Fs.remove(unfinished) }
+        fail render_stopped()
+    }
+    if unfinished != finished {
+        std.sys.Fs.rename(unfinished, finished) catch {
+            std.sys.IoError { kind, .. } => {
+                let _ = try std.sys.Fs.remove(unfinished)
+                fail problem("cannot put the finished video at $finished: $kind")
+            },
+        }
     }
 }
 
-/// Gives up and leaves nothing behind. When it was ffmpeg that gave up, answers why.
+/// Gives up and leaves nothing behind. When it was ffmpeg that gave up and wrote a diagnostic, answers why.
 pub fn VideoWriter.discard(move writer: VideoWriter) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
-    let VideoWriter { ffmpeg, unfinished, finished: _, has_stopped } = move writer
+    let VideoWriter { ffmpeg: wrapped, unfinished, finished: _, has_stopped } = move writer
+    let ffmpeg = std.sync.Mutex.into_inner(move wrapped)
     let reason: Option<str> = .None
     if has_stopped {
-        if (try std.sys.PipeChild.close(move ffmpeg)).ok() is .Some(done) && !done.stderr.trim().is_empty() {
-            reason = .Some(encoder_error(done.stderr))
+        std.sys.IoChild.close_stdin(mut ffmpeg)
+        let exited = (try std.sys.IoChild.wait_within(mut ffmpeg, 2_000_000_000)).ok() ?? .None
+        if exited is .Some(_) {
+            if (try std.sys.IoChild.close(move ffmpeg)).ok() is .Some(done) && !done.stderr.trim().is_empty() {
+                reason = .Some(encoder_error(done.stderr))
+            }
+        } else {
+            std.sys.IoChild.abort(move ffmpeg)
         }
     } else {
-        std.sys.PipeChild.abort(move ffmpeg)
+        std.sys.IoChild.abort(move ffmpeg)
     }
     let _ = try std.sys.Fs.remove(unfinished)
     reason

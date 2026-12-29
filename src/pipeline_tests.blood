@@ -22,3 +22,10 @@ test "the final picture starts with its first exposure and never reads past its 
     assert next_source_frame(pictures, 1, 1) == 15
     assert next_source_frame(pictures, 1, 2) == 15
 }
+
+test "a single-frame shot never prefetches past its only source frame" {
+    let pictures: Vec<Vec<Exposure>> = [
+        [Exposure { frame: 4, views: [] }],
+    ]
+    assert next_source_frame(pictures, 0, 0) == 4
+}

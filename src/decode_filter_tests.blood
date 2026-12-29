@@ -3,6 +3,7 @@ namespace reframe360
 test "dual-lens video filters share the CPU with the rest of the render" {
     assert decode_filter_threads(true, 90, false, 1) == 1
     assert decode_filter_threads(true, 90, false, 2) == 1
+    assert decode_filter_threads(true, 90, false, 4) == 1
     assert decode_filter_threads(true, 90, false, 8) == 4
     assert decode_filter_threads(true, 90, false, 28) == 6
 }

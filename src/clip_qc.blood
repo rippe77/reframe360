@@ -96,9 +96,25 @@ pub fn ExportScan.observe(mut scan: ExportScan, previous: [u8], current: [u8], a
     scan.count += 1
 }
 
+/// Reads one chunk from a verification child, polling `report` every `poll_ns` while blocked.
+/// Returns `Some(0)` at EOF, `Some(n)` on progress, `None` on a read error, and fails `render_stopped()` if cancelled.
+pub fn read_scan_chunk(mut child: std.sys.ReadPipeChild, mut into: std.bytes.Bytes, poll_ns: u64, done: u64, total: u64, report: (u64, u64) -> bool) -> Option<u64> needs { std.sys.Process } fails { Problem } {
+    loop {
+        let got: Result<u64, std.sys.IoError> = try std.sys.ReadPipeChild.read_within(mut child, mut into, poll_ns)
+        match got {
+            .Ok(n) => return .Some(n),
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => {
+                if !report(done, total) { fail render_stopped() }
+            },
+            .Err(_) => return .None,
+        }
+    }
+}
+
 /// Keep one sample per decoded frame. Timestamp-based duplication or dropping would
 /// change both the count and the indices of permitted repeats.
-priv fn scan_export(path: str, allowed_repeats: [bool]) -> ExportScan needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+priv fn scan_export(path: str, allowed_repeats: [bool], done: u64, total: u64, report: (u64, u64) -> bool) -> ExportScan needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+    if !report(done, total) { fail render_stopped() }
     let w: u64 = 160
     let h: u64 = 90
     let frame_bytes = w * h
@@ -115,21 +131,30 @@ priv fn scan_export(path: str, allowed_repeats: [bool]) -> ExportScan needs { st
     let read_ahead = std.bytes.Bytes.new()
     let scan = ExportScan {}
     let read_error = false
+    let cancelled = false
     while true {
+        if !report(done, total) { cancelled = true; break }
         cur.clear()
         cur.push_bytes(read_ahead.view_of())
         while cur.len() < frame_bytes {
-            let got = std.sys.ReadPipeChild.read_some(mut child, mut cur) catch {
-                _ => { read_error = true; break },
+            let chunk = try read_scan_chunk(mut child, mut cur, WRITER_POLL_NS, done, total, report)
+            match chunk {
+                .Ok(.Some(0)) => break,
+                .Ok(.Some(_)) => (),
+                .Ok(.None) => { read_error = true; break },
+                .Err(_) => { cancelled = true; break },
             }
-            if got == 0 { break }
         }
-        if cur.len() < frame_bytes { break }
+        if cancelled || read_error || cur.len() < frame_bytes { break }
         read_ahead.clear()
         read_ahead.push_bytes(cur.view_range(frame_bytes, cur.len()))
         cur.truncate(frame_bytes)
         scan.observe(prev.view_of(), cur.view_of(), allowed_repeats)
         std.mem.swap(mut prev, mut cur)
+    }
+    if cancelled {
+        std.sys.ReadPipeChild.abort(move child)
+        fail render_stopped()
     }
     if read_error || cur.len() != 0 {
         std.sys.ReadPipeChild.abort(move child)
@@ -149,20 +174,20 @@ priv fn frame_mad(a: [u8], b: [u8]) -> f64 {
 }
 
 /// Verifies an exported video against every requested invariant. Refuses to report success on mismatch.
-pub fn verify_exported_clip(path: str, expected_frames: u64, expected_width: u64, expected_height: u64, expected_fps: f64, expect_audio: bool, expected_trc: str, allowed_repeats: [bool]) -> ExportVerification needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
-    let report = probe_flat_video(path, false)?
+pub fn verify_exported_clip(path: str, expected_frames: u64, expected_width: u64, expected_height: u64, expected_fps: f64, expect_audio: bool, expected_trc: str, allowed_repeats: [bool], report: (u64, u64) -> bool) -> ExportVerification needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+    let probe = probe_flat_video(path, false)?
     let video_opt: Option<QcStream> = .None
     let audio_opt: Option<QcStream> = .None
-    for s in report.streams {
+    for s in probe.streams {
         if s.codec_type == "video" && video_opt is .None { video_opt = .Some(s.clone()) }
         if s.codec_type == "audio" && audio_opt is .None { audio_opt = .Some(s.clone()) }
     }
     let video = video_opt ?? fail fault("post-export verification failed: $path contains no video stream")
-    let scan = scan_export(path, allowed_repeats)?
+    let scan = scan_export(path, allowed_repeats, expected_frames, expected_frames, report)?
     let actual_frames = scan.count
     let fps = match parse_frame_rate(video.r_frame_rate) { .Some(r) => r.per_second(), .None => expected_fps }
-    let vid_dur = std.num.parse_f64(video.duration) ?? (std.num.parse_f64(report.format.duration) ?? (actual_frames.to_f64() / fps.max(1.0)))
-    let bps = std.num.parse_f64(video.bit_rate) ?? (std.num.parse_f64(report.format.bit_rate) ?? 0.0)
+    let vid_dur = std.num.parse_f64(video.duration) ?? (std.num.parse_f64(probe.format.duration) ?? (actual_frames.to_f64() / fps.max(1.0)))
+    let bps = std.num.parse_f64(video.bit_rate) ?? (std.num.parse_f64(probe.format.bit_rate) ?? 0.0)
     let bpp = if video.width > 0 && video.height > 0 && fps > 0.0 { bps / ((video.width * video.height).to_f64() * fps) } else { 0.0 }
 
     let errors: Vec<str> = []

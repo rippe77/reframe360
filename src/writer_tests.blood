@@ -1,0 +1,127 @@
+namespace reframe360
+
+priv fn stalled_child_command() -> std.sys.Command {
+    if std.os.target() is .Windows {
+        std.sys.Command {
+            program: "cmd.exe"
+            args: ["/C", "ping -n 6 127.0.0.1 >nul"]
+            cwd: ""
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 0
+        }
+    } else {
+        std.sys.Command {
+            program: "sh"
+            args: ["-c", "sleep 5"]
+            cwd: ""
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 0
+        }
+    }
+}
+
+priv fn spawn_test_child(cmd: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    std.sys.spawn_io(cmd, options)?
+}
+
+test "cancellation interrupts a pending write before the per-frame timeout" {
+    assert writer_stop_reason(1, true) is .None
+    assert writer_stop_reason(1, false) is .Some(message) && message.contains("stopped")
+    assert writer_stop_reason(119_000_000_000 / WRITER_POLL_NS, true) is .None
+    assert writer_stop_reason(120_000_000_000 / WRITER_POLL_NS, true) is .Some(reason) && reason.contains("ffmpeg")
+}
+
+test "blocked subprocess writes stop promptly on cancellation and timeout" {
+    provide { std.tasks.PoolTasks, std.sys.SystemProcess } {
+        let payload = std.bytes.Bytes.new()
+        payload.resize(2_000_000, 0)
+
+        let child_cancel = std.sync.Mutex.new(spawn_test_child(stalled_child_command())?)
+        let cancelled = try write_interruptible(child_cancel, payload.view_of(), 50_000_000, 100, { => false })
+        std.sys.IoChild.abort(std.sync.Mutex.into_inner(move child_cancel))
+        assert cancelled is .Err(e) && e.message.contains("stopped")
+
+        let child_timeout = std.sync.Mutex.new(spawn_test_child(stalled_child_command())?)
+        let timed_out = try write_interruptible(child_timeout, payload.view_of(), 50_000_000, 2, { => true })
+        std.sys.IoChild.abort(std.sync.Mutex.into_inner(move child_timeout))
+        assert timed_out is .Err(e) && e.message.contains("two minutes")
+
+        if !(std.os.target() is .Windows) {
+            let child_ok = std.sync.Mutex.new(spawn_test_child(std.sys.Command {
+                program: "sh"
+                args: ["-c", "wc -c"]
+                cwd: ""
+                stdout: .Capture
+                stderr: .Capture
+                timeout_ns: 0
+            })?)
+            let ok_write = try write_interruptible(child_ok, payload.view_of(), 50_000_000, 100, { => true })
+            let proc = std.sync.Mutex.into_inner(move child_ok)
+            assert ok_write is .Ok(.Ok(_))
+            let done = std.sys.IoChild.close(move proc)?
+            assert done.stdout.trim() == "2000000"
+        }
+    }
+}
+
+test "cancelling during encoder finalisation aborts the child and preserves the existing output" {
+    provide { std.sys.SystemProcess, std.sys.MemFs } {
+        let finished = "out.mp4"
+        let unfinished = "out.mp4.part"
+        std.sys.Fs.write(finished, std.bytes.of_str("existing master"))?
+        std.sys.Fs.write(unfinished, std.bytes.of_str("partial"))?
+        let writer = VideoWriter {
+            ffmpeg: std.sync.Mutex.new(spawn_test_child(stalled_child_command())?)
+            unfinished: unfinished.clone()
+            finished: finished.clone()
+            has_stopped: false
+        }
+        let checks: u64 = 0
+        let outcome = try VideoWriter.finish(move writer, 1, { _ =>
+            checks += 1
+            checks == 1
+        })
+        assert outcome is .Err(e) && e.message.contains("stopped")
+        assert checks >= 2
+        assert std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded(finished, 1024)?.view_of()) == "existing master"
+        assert !(std.sys.Fs.exists(unfinished)?)
+    }
+}
+
+test "discard keeps stderr diagnostics and returns none when stderr is empty" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemProcess, std.sys.MemFs } {
+        let with_err = VideoWriter {
+            ffmpeg: std.sync.Mutex.new(spawn_test_child(std.sys.Command {
+                program: "sh"
+                args: ["-c", "echo 'simulated encoder failure' >&2; exit 1"]
+                cwd: ""
+                stdout: .Capture
+                stderr: .Capture
+                timeout_ns: 0
+            })?)
+            unfinished: "out.mp4.part"
+            finished: "out.mp4"
+            has_stopped: true
+        }
+        assert VideoWriter.discard(move with_err) == .Some("simulated encoder failure")
+
+        let empty_err = VideoWriter {
+            ffmpeg: std.sync.Mutex.new(spawn_test_child(std.sys.Command {
+                program: "sh"
+                args: ["-c", "exit 1"]
+                cwd: ""
+                stdout: .Capture
+                stderr: .Capture
+                timeout_ns: 0
+            })?)
+            unfinished: "out.mp4.part"
+            finished: "out.mp4"
+            has_stopped: true
+        }
+        assert VideoWriter.discard(move empty_err) is .None
+    }
+}
