@@ -542,6 +542,8 @@ pub fn shot_validate(asked: ShotValidate) -> Reply needs { std.sys.Fs, std.sys.P
 priv struct ShotPreviewFacts {
     is_preview: bool
     @std.Json(omit_empty: true)
+    decoder: str = ""
+    @std.Json(omit_empty: true)
     encoder: str = ""
     source_quality: str
     output_path: Option<str>
@@ -608,6 +610,7 @@ pub fn shot_preview(asked: ShotPreview, skip_max_lrv: bool, report: (u64, u64) -
         .None => false,
     }
     if is_video {
+        shot.clip.decoder = asked.decoder
         let out_path = asked.output_path.clone().get() ?? ""
         let encoder = if out_path.ends_with(".mov") { "prores_ks" } else { asked.encoder.ffmpeg_name() }
         let (pw, ph) = preview_size(resolved.spec.width, resolved.spec.height)
@@ -638,6 +641,7 @@ pub fn shot_preview(asked: ShotPreview, skip_max_lrv: bool, report: (u64, u64) -
         let (interp_count, vfi_warning) = shot.render_resolved(resolved, start_f, end_f, pw, ph, out_path, labels, mp4, resolved.spec.sound is .Clip, { done => report(done, end_f - start_f) })?
         let facts = ShotPreviewFacts {
             is_preview: true
+            decoder: shot.clip.decoder.backend(shot.clip.max_lrv is .None && shot.clip.track_per_lens && std.os.target() is .MacOs)
             encoder
             source_quality
             output_path: .Some(out_path)
@@ -655,6 +659,7 @@ pub fn shot_preview(asked: ShotPreview, skip_max_lrv: bool, report: (u64, u64) -
     }
 
     // Stills contact sheet preview.
+    if !(asked.decoder is .Auto) { fail problem("choose MP4 or MOV output for an explicit decoder, or omit `decoder` for stills") }
     if asked.count == 0 || asked.count > 24 { fail problem("ask for 1 to 24 preview stills") }
     let frames = if !asked.frames.is_empty() {
         for f in asked.frames {

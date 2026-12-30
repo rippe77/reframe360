@@ -131,7 +131,7 @@ An agent skill teaching 360° workflow craft and tool composition lives at [skil
 
 ### NVIDIA input decoding
 
-For a compatible NVIDIA GPU and driver, `reframe360 clip export shot.json --decoder nvdec --color-grade none -o master.mov` offloads source video decoding to NVDEC. Use `decoder: "nvdec"` with MCP `clip_export`. The output format remains independent of the decoder. Decoded lens frames return to system memory for stitching. Speed depends on GPU transfer costs, source codec and CPU load.
+For a compatible NVIDIA GPU and driver, `reframe360 clip export shot.json --decoder nvdec --color-grade none -o master.mov` offloads source video decoding to NVDEC. For video previews, use `reframe360 shot preview shot.json --decoder nvdec --encoder nvenc -o preview.mp4`. Both MCP `shot_preview` and `clip_export` accept `decoder: "nvdec"` for video and return the selected decoder. Omit the decoder for stills. The output format remains independent of the decoder. Decoded lens frames return to system memory for stitching. Speed depends on GPU transfer costs, source codec and CPU load.
 
 The default `auto` keeps the existing macOS VideoToolbox path and software decoding elsewhere. If the driver, hardware or FFmpeg build lacks support, retry with `--decoder software` or set `FFMPEG` to a build with NVDEC support.
 

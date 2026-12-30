@@ -84,6 +84,8 @@ priv fn decode_selected(clip: Clip, frames: [u64], lens_px: u64, chosen: str, sc
     let filter = "[0:v:0]$chosen"
     if max_proxy {
         args.push("-xerror")
+        // The MAX proxy is one AVC track. Download it before the CPU range conversion.
+        if backend == "nvdec" { filter.push(",hwdownload,format=nv12") }
     } else if clip.is_max() {
         // A MAX stores two EAC strips, not square lenses. Never extend the shorter strip.
         let fetch = if backend != "software" { "$chosen,hwdownload,format=nv12" } else { chosen }

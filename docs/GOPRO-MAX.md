@@ -81,7 +81,7 @@ All four channels must have the same number of packets (at least three), continu
 
 Only in this case, shutter timestamps may deviate by up to 13 ms (less than 0.4 frame at 30 fps). Fewer than half the packets may exceed 1 ms, with at most five in a row. The first and last timestamps must be within 1 ms. If all four streams end one frame early, the last shutter timestamp may be off by up to 2 ms when the previous timestamp is within 1 ms. Orientation and gravity still have a 1 ms limit throughout. The reader preserves the recorded exposure durations.
 
-With an orientation tail or significant in-camera roll, previews decode the original strips. A body-fixed LRV cannot establish the same image transform on these recordings. The combined Windows build also accepts `--encoder nvenc` on MP4 previews and exports and `--decoder nvdec` on exports.
+With an orientation tail or significant in-camera roll, previews decode the original strips. A body-fixed LRV cannot establish the same image transform on these recordings. The combined Windows build also accepts `--encoder nvenc` on MP4 previews and exports and `--decoder nvdec` on video previews and exports. The decoder applies to the selected LRV or original, including a retry on the original.
 
 ## Reproduce the checks
 

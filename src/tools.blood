@@ -278,6 +278,8 @@ pub struct ShotPreview {
     /// Path to `shot.json`, inline JSON text, or `-` to read from stdin (CLI only; do not pass `-` over MCP).
     @cli.Command(positional: true)
     pub shot: str
+    /// Input decoder for MP4 and MOV previews. `auto` keeps platform defaults, `software` forces CPU decoding and `nvdec` requires CUDA-enabled FFmpeg and a compatible NVIDIA driver.
+    pub decoder: VideoDecoder = .Auto
     /// Output path: `.jpg` for a stills contact sheet, or `.mp4`/`.mov` for a fast proxy preview video stamped `is_preview: true`.
     @cli.Command(short: "o")
     pub output_path: Option<str> = .None

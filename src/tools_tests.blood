@@ -16,6 +16,17 @@ test "export decode policy keeps platform defaults and supports explicit CPU or 
     assert msg.contains("nvdec") && msg.contains("software")
 }
 
+test "video previews preserve automatic decode and accept explicit CPU or NVDEC" {
+    let standard = Tool.called("shot_preview", "{\"shot\":\"a.json\",\"output_path\":\"out.mp4\"}")?
+    assert standard is .ShotPreview(a) && a.decoder is .Auto
+    let cpu = Tool.called("shot_preview", "{\"shot\":\"a.json\",\"output_path\":\"out.mov\",\"decoder\":\"software\"}")?
+    assert cpu is .ShotPreview(b) && b.decoder is .Software
+    let gpu = Tool.called("shot_preview", "{\"shot\":\"a.json\",\"output_path\":\"out.mp4\",\"decoder\":\"nvdec\",\"encoder\":\"nvenc\"}")?
+    assert gpu is .ShotPreview(c) && c.decoder is .Nvdec && c.encoder is .Nvenc
+    let msg = why_refused("shot_preview", "{\"shot\":\"a.json\",\"decoder\":\"bad\"}")
+    assert msg.contains("nvdec") && msg.contains("software")
+}
+
 test "clip_export refuses missing color_grade and explains the choices" {
     let said = why_refused("clip_export", "{\"shot\":\"shot.json\",\"output_path\":\"a.mov\"}")
     assert said.starts_with("`color_grade` is missing")
