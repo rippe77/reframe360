@@ -51,3 +51,102 @@ test "yaw 0 is where the front lens faced in the first frame" {
     let track = OrientationTrack.solve(recording, .World, 1.0)
     assert heading_of(track.at(0.0).apply(FORWARD)).abs() < 1.0e-6
 }
+
+test "a sustained 10-second corner does not tilt the horizon" {
+    // 60 seconds upright, with a steady 10-second banked turn from t=25s..35s where centripetal force
+    // pushes apparent "up" sideways by 20 degrees (total magnitude 1/cos(20°) = 1.064 g, inside ±0.08 g trust).
+    let motion: Vec<MotionSample> = []
+    let dt = 0.01
+    let corner_accel = (radians(20.0)).tan()
+    for i in 0..6_000 {
+        let time = i.to_f64() * dt
+        let force = if time >= 25.0 && time <= 35.0 {
+            Vec3 { x: corner_accel, y: -1.0, z: 0.0 }
+        } else {
+            UP
+        }
+        motion.push(MotionSample { time, turn_rate: ZERO, force })
+    }
+    let recording = Recording {
+        camera: "test", recorded_at: "", colour_mode: "", calibration: [[], []], window_side: 1.0, cover_scale: 1.0, front_track: 0, readout_seconds: 0.0
+        motion, frame_times: [[0.0], [0.0]], frame_exposures: [[dt], [dt]]
+    }
+    let track = OrientationTrack.solve(recording, .World, 1.0)
+    // With the old 4 s window, mid-corner horizon tilted > 13 degrees; with 15 s it stays under 4 degrees.
+    let mid_up = track.at(30.0).apply(UP)
+    let mid_tilt = degrees(mid_up.dot(UP).clamp(-1.0, 1.0).acos())
+    assert mid_tilt < 4.5
+}
+
+test "clip starting mid-turn does not lock horizon to the first sample" {
+    // 30 seconds where only the very first second has a 20-degree lateral acceleration spike.
+    let motion: Vec<MotionSample> = []
+    let dt = 0.01
+    let spike = (radians(20.0)).tan()
+    for i in 0..3_000 {
+        let time = i.to_f64() * dt
+        let force = if time < 1.0 { Vec3 { x: spike, y: -1.0, z: 0.0 } } else { UP }
+        motion.push(MotionSample { time, turn_rate: ZERO, force })
+    }
+    let recording = Recording {
+        camera: "test", recorded_at: "", colour_mode: "", calibration: [[], []], window_side: 1.0, cover_scale: 1.0, front_track: 0, readout_seconds: 0.0
+        motion, frame_times: [[0.0], [0.0]], frame_exposures: [[dt], [dt]]
+    }
+    let track = OrientationTrack.solve(recording, .World, 1.0)
+    // Edge-clamping previously gave 50% weight to t=0 (~10° tilt); in-bounds smoothing stays under 1.5°.
+    let start_up = track.at(0.0).apply(UP)
+    let start_tilt = degrees(start_up.dot(UP).clamp(-1.0, 1.0).acos())
+    assert start_tilt < 1.5
+}
+
+test "fpv smooths out high-frequency vibration while preserving a sustained 30-degree lean" {
+    let motion: Vec<MotionSample> = []
+    let truth: Vec<Quat> = []
+    let dt = 0.005
+    for i in 0..2_000 {
+        let t = i.to_f64() * dt
+        let lean = radians(30.0) * (PI * t / 10.0).sin()
+        let shake = radians(8.0) * (2.0 * PI * 6.0 * t).sin()
+        let roll = lean + shake
+        let d_roll = radians(30.0) * (PI / 10.0) * (PI * t / 10.0).cos() + radians(8.0) * (2.0 * PI * 6.0) * (2.0 * PI * 6.0 * t).cos()
+        let q = Quat.about_z(roll)
+        truth.push(q)
+        motion.push(MotionSample { time: t, turn_rate: Vec3 { x: 0.0, y: 0.0, z: d_roll }, force: q.inverse().apply(UP) })
+    }
+    let recording = Recording {
+        camera: "test", recorded_at: "", colour_mode: "", calibration: [[], []], window_side: 1.0, cover_scale: 1.0, front_track: 0, readout_seconds: 0.0
+        motion, frame_times: [[0.0], [0.0]], frame_exposures: [[dt], [dt]]
+    }
+    let track = OrientationTrack.solve(recording, .Fpv, 1.2)
+    // Sample around t=5.0s across one full 6 Hz shake cycle (t=4.95s..5.15s):
+    // lean stays ~30° throughout, while the ±8° shake is smoothed to < 1.5° ripple.
+    let min_tilt: f64 = 90.0
+    let max_tilt: f64 = 0.0
+    for i in 990u64..1_030u64 {
+        let t = i.to_f64() * dt
+        let seen_up = track.at(t).apply(truth[i].inverse().apply(UP))
+        let tilt = degrees(seen_up.dot(UP).clamp(-1.0, 1.0).acos())
+        min_tilt = min_tilt.min(tilt)
+        max_tilt = max_tilt.max(tilt)
+    }
+    assert min_tilt > 27.0 && max_tilt < 33.0
+    assert (max_tilt - min_tilt) < 2.0
+}
+
+test "fpv applies horizon_offset_deg and ignores gravity force" {
+    let motion: Vec<MotionSample> = []
+    let dt = 0.01
+    for i in 0..300 {
+        // Extreme 3 g lateral force, stationary camera: fpv ignores gravity completely.
+        motion.push(MotionSample { time: i.to_f64() * dt, turn_rate: ZERO, force: Vec3 { x: 3.0, y: -1.0, z: 0.0 } })
+    }
+    let recording = Recording {
+        camera: "test", recorded_at: "", colour_mode: "", calibration: [[], []], window_side: 1.0, cover_scale: 1.0, front_track: 0, readout_seconds: 0.0
+        motion, frame_times: [[0.0], [0.0]], frame_exposures: [[dt], [dt]]
+    }
+    let track = OrientationTrack.solve_with_offset(recording, .Fpv, 1.2, HorizonOffset { pitch_deg: 0.0, roll_deg: 5.0 })
+    let tilted = track.at(1.5).apply(UP)
+    let angle = degrees(tilted.dot(UP).clamp(-1.0, 1.0).acos())
+    assert (angle - 5.0).abs() < 0.05
+    assert hold_name(.Fpv) == "fpv"
+}

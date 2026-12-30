@@ -98,9 +98,9 @@ pub struct ShotSpec {
     pub version: u64 = 1
     /// Path to the raw `.insv` or `.lrv` recording. Export automatically prefers the sibling `.insv` original.
     pub recording: str
-    /// Stabilisation reference frame: `world` (FlowState + Direction Lock), `camera_heading`, or `camera` (raw).
+    /// Stabilisation reference frame (default `world`): `world` = level horizon, fixed direction from frame 0 (Studio: FlowState on, Direction Lock off; turning a 90° corner leaves you looking sideways until you keyframe yaw); `camera_heading` = level horizon, turns smoothly where the front lens points via `heading_smoothing_s` (Studio: FlowState + Direction Lock; swinging a selfie stick turns the view too); `fpv` = shake-smoothed follow on all three axes without horizon lock (Studio: FPV Stabilization; smooths bumps and vibration while keeping bike, helmet, or drone lean and pitch); `camera` = raw unstabilised camera body (Studio: FlowState off; every bump and tilt shows through).
     pub reference_frame: Hold = Hold.World
-    /// Smoothing window in seconds when `reference_frame` is `camera_heading` (default 1.2).
+    /// Smoothing window in seconds when `reference_frame` is `camera_heading` (default 1.2; ignored for `world`, `fpv`, and `camera`).
     pub heading_smoothing_s: f64 = 1.2
     /// Optional manual horizon pitch/roll trim in degrees.
     pub horizon_offset_deg: HorizonOffset = HorizonOffset {}

@@ -130,6 +130,55 @@ pub fn Recording.cover_scale_for(recording: Recording, profile: LensProfile) -> 
     }
 }
 
+/// Aligns the trailer's exposure list to the video frames this file actually holds.
+/// The `.lrv` proxy of a 50, 60, or 100+ fps recording keeps every nth picture while copying the
+/// original's full exposure table; without aligning, proxy frame N reads original exposure N.
+pub fn align_exposures_to_frame_rate(mut recording: Recording, frames_per_second: f64) {
+    for side in 0..2 {
+        let ratio = exposure_rate_ratio(recording.frame_times[side], recording.frame_exposures[side], frames_per_second)
+        if ratio <= 1.05 { continue }
+        let rounded = ratio.round()
+        if (ratio - rounded).abs() <= 0.05 {
+            let stride = std.num.max(rounded.to_u64(), 2)
+            recording.frame_times[side] = stride_pick(recording.frame_times[side], stride)
+            recording.frame_exposures[side] = stride_pick(recording.frame_exposures[side], stride)
+        } else {
+            recording.frame_times[side] = ratio_pick(recording.frame_times[side], ratio)
+            recording.frame_exposures[side] = ratio_pick(recording.frame_exposures[side], ratio)
+        }
+    }
+}
+
+/// Ratio of exposure cadence to video frame rate (`> 1` when a proxy drops intermediate frames).
+/// Reconstructs frame-end timestamps (`time + exposure / 2`) so auto-exposure shutter changes
+/// between the first and last frame do not distort the measured sensor period.
+priv fn exposure_rate_ratio(times: [f64], exposures: [f64], frames_per_second: f64) -> f64 {
+    if times.len() < 2 || frames_per_second <= 0.0 { return 1.0 }
+    let last = times.len() - 1
+    let start_end = times[0] + if exposures.len() > 0 { exposures[0] * 0.5 } else { 0.0 }
+    let stop_end = times[last] + if exposures.len() > last { exposures[last] * 0.5 } else { 0.0 }
+    let step = (stop_end - start_end) / last.to_f64()
+    if step <= 0.0 { return 1.0 }
+    1.0 / (frames_per_second * step)
+}
+
+priv fn stride_pick(values: [f64], stride: u64) -> Vec<f64> {
+    [values[i * stride] for i in 0..(values.len() + stride - 1) / stride]
+}
+
+priv fn ratio_pick(values: [f64], ratio: f64) -> Vec<f64> {
+    let n = values.len()
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    loop {
+        let idx = (i.to_f64() * ratio).round().to_u64()
+        if idx >= n { break }
+        out.push(values[idx])
+        i += 1
+    }
+    out
+}
+
 /// Peak instantaneous angular rate of the camera body (deg/s) during `[from_time, to_time]`.
 pub fn Recording.peak_gyro_deg_per_s(recording: Recording, from_time: f64, to_time: f64) -> f64 {
     let motion = recording.motion.view_of()

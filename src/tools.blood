@@ -87,7 +87,7 @@ pub struct RecordingScan {
     pub pitch: f64 = 0.0
     /// Horizontal FOV in degrees for a directional view (requires `yaw`).
     pub fov: f64 = 100.0
-    /// Stabilisation reference frame: `world`, `camera_heading`, or `camera`.
+    /// Stabilisation reference frame (default `world`): `world` = level horizon, fixed direction from frame 0 (Studio: FlowState on, Direction Lock off; turning a 90° corner leaves you looking sideways until you keyframe yaw); `camera_heading` = level horizon, turns smoothly where the front lens points (Studio: FlowState + Direction Lock; swinging a selfie stick turns the view too); `fpv` = shake-smoothed follow on all three axes without horizon lock (Studio: FPV Stabilization; smooths bumps and vibration while keeping bike, helmet, or drone lean and pitch); `camera` = raw unstabilised camera body (Studio: FlowState off; every bump and tilt shows through).
     pub reference_frame: Hold = Hold.World
     /// Report a bug, UX friction, or missing feature. Leave out personal names, places, and dates.
     pub complaints: Option<str> = .None
@@ -127,9 +127,9 @@ pub struct RecordingInspect {
     pub width: u64 = 1920
     /// Height for regional crop or shot outline aspect (default 1080).
     pub height: u64 = 1080
-    /// Stabilisation reference frame: `world`, `camera_heading`, or `camera`.
+    /// Stabilisation reference frame (default `world`): `world` = level horizon, fixed direction from frame 0 (Studio: FlowState on, Direction Lock off; turning a 90° corner leaves you looking sideways until you keyframe yaw); `camera_heading` = level horizon, turns smoothly where the front lens points via `heading_smoothing_s` (Studio: FlowState + Direction Lock; swinging a selfie stick turns the view too); `fpv` = shake-smoothed follow on all three axes without horizon lock (Studio: FPV Stabilization; smooths bumps and vibration while keeping bike, helmet, or drone lean and pitch); `camera` = raw unstabilised camera body (Studio: FlowState off; every bump and tilt shows through).
     pub reference_frame: Hold = Hold.World
-    /// Smoothing window in seconds when `reference_frame` is `camera_heading`.
+    /// Smoothing window in seconds when `reference_frame` is `camera_heading` (default 1.2; ignored for `world`, `fpv`, and `camera`).
     pub heading_smoothing_s: f64 = 1.2
     /// Choose `auto` for MAX. Insta360 also accepts `bare`, `nd` and `guard`.
     pub lens_profile: LensProfile = LensProfile.Auto
@@ -178,9 +178,9 @@ pub struct TrackCreate {
     pub start: Option<f64> = .None
     /// End time in seconds (defaults to latest sighting + 5s or recording end).
     pub end: Option<f64> = .None
-    /// Stabilisation reference frame (`world`, `camera_heading`, or `camera`); must match the shot that uses this track.
+    /// Stabilisation reference frame (`world`, `camera_heading`, `fpv`, or `camera`); must match the shot that uses this track. `world` = level horizon, fixed direction from frame 0; `camera_heading` = level horizon, turns with front lens; `fpv` = shake-smoothed 3-axis follow without horizon lock (keeps lean); `camera` = raw unstabilised.
     pub reference_frame: Hold = Hold.World
-    /// Smoothing window in seconds when `reference_frame` is `camera_heading`.
+    /// Smoothing window in seconds when `reference_frame` is `camera_heading` (default 1.2; ignored for `world`, `fpv`, and `camera`).
     pub heading_smoothing_s: f64 = 1.2
     /// Force full-quality .insv or .360 video for fine detail. By default MAX uses a verified LRV when available and falls back to the .360 original.
     pub original: bool = false
@@ -250,7 +250,7 @@ pub struct ShotInit {
     pub fov: f64 = 80.0
     /// Virtual lens projection (`rectilinear`, `panini`, `fisheye`, `stereographic`).
     pub projection: Projection = Projection.Rectilinear
-    /// Stabilisation reference frame (`world`, `camera_heading`, or `camera`).
+    /// Stabilisation reference frame (default `world`): `world` = level horizon, fixed direction from frame 0 (Studio: FlowState on, Direction Lock off; turning a 90° corner leaves you looking sideways until you keyframe yaw); `camera_heading` = level horizon, turns smoothly where the front lens points (Studio: FlowState + Direction Lock; swinging a selfie stick turns the view too); `fpv` = shake-smoothed follow on all three axes without horizon lock (Studio: FPV Stabilization; smooths bumps and vibration while keeping bike, helmet, or drone lean and pitch); `camera` = raw unstabilised camera body (Studio: FlowState off; every bump and tilt shows through).
     pub reference_frame: Hold = Hold.World
     /// Output width in pixels (default 1920).
     pub width: u64 = 1920
@@ -423,7 +423,7 @@ pub fn what_does_not_fit(bad: std.json.Bad, arguments: str, schema: str) -> str 
         "str" => "text",
         "a list" => "a list in square brackets",
         "Ease" => "one of [\"smooth\", \"linear\"]",
-        "Hold" => "one of [\"world\", \"camera_heading\", \"camera\"]",
+        "Hold" => "one of [\"world\", \"camera_heading\", \"fpv\", \"camera\"]",
         "VideoDecoder" => "one of [\"auto\", \"software\", \"nvdec\"]",
         "Sound" => "one of [\"clip\", \"none\"]",
         "H264Encoder" => "one of [\"software\", \"nvenc\"]",
@@ -550,7 +550,16 @@ priv fn run_track_correct(asked: TrackCorrect, skip_max_lrv: bool, report: (u64,
     let shot = Shot.open(src, existing.reference_frame, existing.heading_smoothing_s, .Rec709)?
     shot.prefer_max_lrv(asked.original || skip_max_lrv)
     let clip = shot.clip
-    let merged = existing.sightings.clone()
+    let existing_fps = existing.frame_rate.per_second().max(1.0)
+    let same_rate = (existing_fps - clip.frame_rate.per_second()).abs() < 1.0e-3
+    let merged: Vec<ResolvedSighting> = []
+    for s in existing.sightings {
+        let remapped = if same_rate { s } else {
+            let f = clip.nearest_frame(s.frame.to_f64() / existing_fps)
+            ResolvedSighting { frame: f, time_s: hundredths(clip.time_of(f)), yaw_deg: s.yaw_deg, pitch_deg: s.pitch_deg, width_deg: s.width_deg, height_deg: s.height_deg }
+        }
+        merged.push(remapped)
+    }
     for raw in asked.sightings.list {
         let s = raw.resolve(clip)?
         // Replace any existing sighting on the same frame, otherwise append.
@@ -565,8 +574,10 @@ priv fn run_track_correct(asked: TrackCorrect, skip_max_lrv: bool, report: (u64,
         if !replaced { merged.push(s) }
     }
     merged.sort_by { a, b => a.frame.cmp(b.frame) }
-    let start_f = std.num.min(existing.start_frame, merged[0].frame)
-    let end_f = std.num.max(existing.end_frame, merged[merged.len() - 1].frame)
+    let existing_start = if same_rate { existing.start_frame } else { clip.nearest_frame(existing.start_frame.to_f64() / existing_fps) }
+    let existing_end = if same_rate { existing.end_frame } else { clip.nearest_frame(existing.end_frame.to_f64() / existing_fps) }
+    let start_f = std.num.min(existing_start, merged[0].frame)
+    let end_f = std.num.max(existing_end, merged[merged.len() - 1].frame)
     let updated = run_tracker(clip, shot.track, existing.name, existing.reference_frame, existing.heading_smoothing_s, start_f, end_f, merged, report)?
     let sheet_jpeg = draw_track_verification_sheet(shot, updated, 9)?
     updated.save(asked.track_path)?

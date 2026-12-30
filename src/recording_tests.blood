@@ -1,0 +1,89 @@
+namespace reframe360
+
+/// Builds a test recording whose exposure end timestamps step by `step` seconds with varying exposure durations.
+priv fn exposed_every(step: f64, count: u64, exposure_a: f64, exposure_b: f64) -> Recording {
+    let times: Vec<f64> = []
+    let exposures: Vec<f64> = []
+    for i in 0..count {
+        let exp = if i == count - 1 { exposure_b } else { exposure_a }
+        let frame_end = 0.010 + i.to_f64() * step
+        times.push(frame_end - exp * 0.5)
+        exposures.push(exp)
+    }
+    Recording {
+        camera: "test", recorded_at: "", colour_mode: "", calibration: [[], []], window_side: 1.0
+        cover_scale: 1.0, front_track: 0, readout_seconds: 0.0, motion: []
+        frame_times: [times.clone(), times], frame_exposures: [exposures.clone(), exposures]
+    }
+}
+
+test "a 25 fps proxy of a 50 fps recording takes every second exposure" {
+    let recording = exposed_every(0.02, 101, 0.002, 0.002)
+    align_exposures_to_frame_rate(mut recording, 25.0)
+    for side in 0..2 {
+        assert recording.frame_times[side].len() == 51
+        assert recording.frame_exposures[side].len() == 51
+        assert (recording.frame_times[side][0] - 0.009).abs() < 1.0e-9
+        assert (recording.frame_times[side][50] - 2.009).abs() < 1.0e-9
+    }
+}
+
+test "a 25 fps proxy of a 100 fps recording takes every fourth exposure" {
+    let recording = exposed_every(0.01, 101, 0.001, 0.001)
+    align_exposures_to_frame_rate(mut recording, 25.0)
+    assert recording.frame_times[0].len() == 26
+    assert (recording.frame_times[0][25] - 1.0095).abs() < 1.0e-9
+}
+
+test "a 29.97 fps proxy of a 59.94 fps recording takes every second exposure" {
+    let recording = exposed_every(1001.0 / 60000.0, 121, 0.002, 0.002)
+    align_exposures_to_frame_rate(mut recording, 30000.0 / 1001.0)
+    assert recording.frame_times[0].len() == 61
+    assert (recording.frame_times[0][60] - (0.010 + 120.0 * 1001.0 / 60000.0 - 0.001)).abs() < 1.0e-9
+}
+
+test "files holding every picture keep every exposure unchanged" {
+    let cases: Vec<(f64, f64)> = [
+        (0.02, 50.0),
+        (0.04, 25.0),
+        (1001.0 / 30000.0, 30000.0 / 1001.0),
+        (1001.0 / 60000.0, 60000.0 / 1001.0),
+    ]
+    for (step, rate) in cases {
+        let recording = exposed_every(step, 101, 0.002, 0.002)
+        align_exposures_to_frame_rate(mut recording, rate)
+        assert recording.frame_times[0].len() == 101
+    }
+}
+
+test "auto-exposure shutter jumps on short clips do not distort sensor period detection" {
+    // 2 exposures at 50 Hz (20 ms apart) with shutter jumping from 1 ms to 15 ms, paired with a 25 fps proxy.
+    let recording = exposed_every(0.02, 3, 0.001, 0.015)
+    align_exposures_to_frame_rate(mut recording, 25.0)
+    assert recording.frame_times[0].len() == 2
+    assert (recording.frame_exposures[0][1] - 0.015).abs() < 1.0e-9
+}
+
+test "non-integer exposure-to-proxy ratio stays aligned in time" {
+    // 60 Hz exposures sampled by a 25 fps proxy (ratio 2.4): 121 exposures span 2.0 s -> 51 proxy samples.
+    let recording = exposed_every(1.0 / 60.0, 121, 0.002, 0.002)
+    align_exposures_to_frame_rate(mut recording, 25.0)
+    assert recording.frame_times[0].len() == 51
+    assert (recording.frame_times[0][50] - (0.010 + 2.0 - 0.001)).abs() < 1.0e-9
+}
+
+test "SubjectTrack.status_at_time maps timestamps across different clip and track frame rates" {
+    let samples: Vec<TrackSample> = [
+        TrackSample { frame: f, time_s: f.to_f64() / 25.0, status: if f == 260 { .Lost } else { .Measured }, yaw_deg: 0.0, pitch_deg: 0.0, width_deg: 20.0, height_deg: 25.0 }
+        for f in 250..=300
+    ]
+    let track = SubjectTrack {
+        name: "subj", recording: "LRV_20260101_000000_01_001.lrv", frame_rate: FrameRateSpec { frames: 25, seconds: 1 }
+        start_frame: 250, end_frame: 300, backend: "test", sightings: [], samples
+    }
+    assert track.status_at_time(10.0) is .Measured
+    assert track.status_at_time(10.4) is .Lost
+    assert track.status_at_time(12.0) is .Measured
+    assert track.status_at_time(9.0) is .Lost
+    assert track.status_at_time(13.0) is .Lost
+}

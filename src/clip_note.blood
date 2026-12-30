@@ -18,7 +18,7 @@ pub struct ClipNote {
     pub seconds: f64
     pub width: u64
     pub height: u64
-    /// `world`, `camera_heading` (or legacy `follow`), or `camera`.
+    /// `world`, `camera_heading` (or legacy `follow`), `fpv`, or `camera`.
     @std.Json(rename: "mode")
     pub mode_str: str = "world"
     pub follow_seconds: f64 = 1.2

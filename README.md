@@ -12,7 +12,7 @@ Give an agent GoPro MAX `.360` originals or Insta360 `.insv` and `.lrv` recordin
 
 ## Scope: reframe360 vs NLE
 
-- **reframe360** owns everything requiring the full 360° sphere, dual-lens calibration, or camera IMU telemetry: folder/recording scouting, spherical subject tracking, FlowState horizon levelling, Direction Lock, rolling-shutter correction, lens guard / ND filter profiles, decoupled lens projections (`rectilinear`, `panini`, `fisheye`, `stereographic`), over-the-top camera moves, adaptive virtual shutter motion blur, camera-coupled speed ramps/freezes/slow-motion, explicit Log/LUT/Rec.709 export, and full-fidelity flat-clip QC (`clip inspect`, `clip frames`).
+- **reframe360** owns everything requiring the full 360° sphere, dual-lens calibration, or camera IMU telemetry: folder/recording scouting, spherical subject tracking, FlowState horizon levelling, Direction Lock, FPV shake-smoothed follow, rolling-shutter correction, lens guard / ND filter profiles, decoupled lens projections (`rectilinear`, `panini`, `fisheye`, `stereographic`), over-the-top camera moves, adaptive virtual shutter motion blur, camera-coupled speed ramps/freezes/slow-motion, explicit Log/LUT/Rec.709 export, and full-fidelity flat-clip QC (`clip inspect`, `clip frames`).
 - **DaVinci Resolve (or any NLE)** owns flat-clip finishing: timeline assembly, cuts, transitions, titles, music, audio cleanup, colour grading beyond Log/LUT, grain removal, uniform flat-clip slow-mo / Speed Warp, and delivery encoding.
 
 Deferred features are tracked in [docs/BACKLOG.md](docs/BACKLOG.md).
@@ -77,7 +77,7 @@ NVENC requires a compatible NVIDIA GPU, driver and FFmpeg build. Check for `h264
 
 `shot init` writes a starter `shot.json` whose independent curves are keyed by output frame index (`{"frame": 0, "value": ..., "ease": "smooth"|"linear"}`):
 
-- **Timing & optics:** `recording`, `reference_frame` (`world` | `camera_heading` | `camera`), `heading_smoothing_s`, `horizon_offset_deg` (`{pitch_deg, roll_deg}`), `lens_profile` (`auto` | `bare` | `nd` | `guard`), `width`, `height`, `frame_rate` (`{frames, seconds}`), `duration_frames`, `projection` (`rectilinear` | `panini` | `fisheye` | `stereographic`), `sound` (`clip` | `none`).
+- **Timing & optics:** `recording`, `reference_frame` (`world` | `camera_heading` | `fpv` | `camera`), `heading_smoothing_s`, `horizon_offset_deg` (`{pitch_deg, roll_deg}`), `lens_profile` (`auto` | `bare` | `nd` | `guard`), `width`, `height`, `frame_rate` (`{frames, seconds}`), `duration_frames`, `projection` (`rectilinear` | `panini` | `fisheye` | `stereographic`), `sound` (`clip` | `none`).
 - **Independent channels:** `source_time_s` (monotone; equal consecutive values freeze time, `< 1x` slows down with 16-bit VFI, `> 1x` speeds up), `yaw_deg`, `pitch_deg` (unconstrained for over-the-top moves past ±90°), `roll_deg`, `horizontal_fov_deg`, `virtual_shutter_angle_deg`.
 - **Timed subject following (`follow`):** array of `{track, from_frame, to_frame, blend_in_frames, blend_out_frames, axes ("full"|"yaw_only"|"pitch_only"|"vertical_plane"), plane_heading_deg, weight, smoothing_s, screen_x, screen_y, auto_fov}`. Relative `track` paths resolve relative to the `shot.json` folder first.
 - **Framing checks (`keep_in_frame`):** array of `{track, from_frame, to_frame, margin}` verified by `shot validate` before rendering.

@@ -174,6 +174,7 @@ pub fn draw_track_verification_sheet(shot: Shot, track: SubjectTrack, max_tiles:
         [(n - 1) * i / (tiles - 1) for i in 0..tiles]
     }
     let sheet = Sheet.new(indices.len(), 1, 16, 9)
+    let track_fps = track.frame_rate.per_second().max(1.0)
     let exposures: Vec<Exposure> = []
     let views: Vec<View> = []
     for idx in indices {
@@ -183,7 +184,8 @@ pub fn draw_track_verification_sheet(shot: Shot, track: SubjectTrack, max_tiles:
         let aim = Aim { yaw: s.yaw_deg, pitch: s.pitch_deg, roll: 0.0, fov, projection: proj }
         let view = View.through_camera(aim, sheet.tile_width, sheet.tile_height)
         views.push(view)
-        exposures.push(Exposure { frame: s.frame, views: [view] })
+        let clip_frame = shot.clip.nearest_frame(s.frame.to_f64() / track_fps)
+        exposures.push(Exposure { frame: clip_frame, views: [view] })
     }
     let stills = shot.stills(exposures, sheet.tile_width, sheet.tile_height)?
     for i in 0..indices.len() {

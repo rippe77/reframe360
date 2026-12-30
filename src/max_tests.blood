@@ -92,6 +92,20 @@ test "MAX world lock survives a full turn, both poles and an inverted camera" {
     }
 }
 
+test "MAX FPV preserves a bank while smoothing vibration in frame attitudes" {
+    let truth: Vec<Quat> = []
+    for i in 0..=120 {
+        let shake = 6.0 * (2.0 * PI * 6.0 * i.to_f64() / 30.0).sin()
+        truth.push(Quat.about_z(radians(25.0 + shake)))
+    }
+    let recording = max_test_poses(truth)?
+    let fpv = OrientationTrack.solve(recording, .Fpv, 1.2)
+    for i in 45u64..75u64 {
+        let seen_up = fpv.at(recording.frame_times[0][i]).apply(truth[i].inverse().apply(UP))
+        assert (angle_between(seen_up, UP) - 25.0).abs() < 1.0
+    }
+}
+
 test "MAX camera heading crosses straight up and back without a half-turn" {
     let truth: Vec<Quat> = []
     for i in 0..=120 {

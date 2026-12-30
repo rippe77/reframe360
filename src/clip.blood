@@ -67,6 +67,7 @@ pub fn Clip.open(path: str) -> Clip needs { std.sys.Fs, std.sys.Process, std.sys
         fail problem("$path is not a 360 recording: its picture is ${first.width}x${first.height}, not two lenses")
     }
     let frame_rate = parse_frame_rate(first.r_frame_rate) ?? fail fault("$path has no usable frame rate")
+    align_exposures_to_frame_rate(mut recording, frame_rate.per_second())
     let frame_count = std.num.parse_u64(first.nb_frames) ?? recording.frame_times[0].len()
     if frame_count == 0 { fail problem("$path has no frames") }
     Clip {
@@ -187,6 +188,17 @@ pub fn proxy_beside(path: str) -> str needs { std.sys.Fs } { sibling(path, ORIGI
 
 /// The full-quality original beside a proxy. Rendering uses it when it is there.
 pub fn original_beside(path: str) -> str needs { std.sys.Fs } { sibling(path, PROXY_NAME, ORIGINAL_NAME) }
+
+/// The frame rate of the paired `.insv` original when present, otherwise this clip's own frame rate.
+/// Keeps omitted shot frame rates and slow-motion checks on proxy previews consistent with `clip export`.
+pub fn Clip.native_frame_rate(clip: Clip) -> FrameRate needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let orig = original_beside(clip.path)
+    if orig == clip.path { return clip.frame_rate }
+    if (try probe(orig)).ok() is .Some(report) && !report.streams.is_empty() {
+        if parse_frame_rate(report.streams[0].r_frame_rate) is .Some(r) { return r }
+    }
+    clip.frame_rate
+}
 
 /// The parts of a file name that tell an original from its proxy: `<kind>_<date>_<time>_<digits>_<number><extension>`.
 priv struct NameParts { kind: str, digits: str, extension: str }

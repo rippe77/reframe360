@@ -9,11 +9,20 @@ namespace reframe360
 @derive(Copy, Eq, Show, std.Json, cli.Value, ArgumentType)
 @std.Json(rename_all: "snake_case")
 pub enum Hold {
-    /// Level horizon, fixed compass direction (FlowState + Direction Lock).
+    /// Level horizon, fixed direction from frame 0 (Studio: FlowState on, Direction Lock off).
+    /// Horizon stays flat and the view keeps facing where the front lens pointed at the start;
+    /// turning a 90° corner leaves you looking sideways until you keyframe yaw.
     World
-    /// Level horizon, turning smoothly with the camera's heading.
+    /// Level horizon, follows where the front lens turns (Studio: FlowState + Direction Lock).
+    /// Horizon stays flat and bumps or leans are removed, while the view turns smoothly around
+    /// corners to follow where the front lens points (smoothed by `heading_smoothing_s`).
     CameraHeading
-    /// Unstabilised: moves rigidly with the camera body.
+    /// Shake-smoothed, follows the camera on all three axes without horizon lock (Studio: FPV Stabilization).
+    /// Road vibration and bumps are smoothed away, while the view still turns around corners,
+    /// leans into bends, and pitches up hills with a bike, helmet, or drone.
+    Fpv
+    /// Raw unstabilised camera body (Studio: FlowState off).
+    /// Zero stabilisation: every bump, buzz, turn, and lean shows straight through.
     Camera
 }
 
@@ -21,6 +30,7 @@ pub fn hold_name(hold: Hold) -> str {
     match hold {
         .World => "world",
         .CameraHeading => "camera_heading",
+        .Fpv => "fpv",
         .Camera => "camera",
     }
 }
@@ -54,7 +64,11 @@ priv const GRAVITY_STEP_SECONDS: f64 = 0.1
 priv const GRAVITY_TOLERANCE_G: f64 = 0.08
 /// ... and the camera turns slower than about this.
 priv const GRAVITY_TURN_LIMIT: f64 = 0.61
-priv const GRAVITY_SMOOTHING_SECONDS: f64 = 4.0
+/// Long enough that sustained vehicle corners and braking average out instead of tilting the horizon.
+priv const GRAVITY_SMOOTHING_SECONDS: f64 = 15.0
+/// Grid step and Gaussian smoothing width for `fpv` 3-axis shake removal (removes vibration while keeping lean).
+priv const FPV_STEP_SECONDS: f64 = 0.02
+priv const FPV_SMOOTHING_SECONDS: f64 = 0.25
 
 pub struct OrientationTrack {
     priv times: Vec<f64>
@@ -99,6 +113,15 @@ pub fn OrientationTrack.solve_with_offset(recording: Recording, hold: Hold, foll
         return max_orientation(recording.frame_times[0], attitude, recording.motion, hold, follow_seconds, offset_q)
     }
     let motion = recording.motion.view_of()
+    if hold is .Fpv {
+        if motion.is_empty() {
+            return OrientationTrack { times: [0.0], world_from_camera: [NO_ROTATION], held_headings: [0.0], step_trust: [1.0], horizon_offset: offset_q }
+        }
+        let rotations = integrate_gyro(motion, ZERO)
+        let times = [sample.time for sample in motion]
+        fpv_smooth(mut rotations, times)
+        return OrientationTrack { times, world_from_camera: rotations, held_headings: [0.0], step_trust: [1.0], horizon_offset: offset_q }
+    }
     let gyro_error = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     for _ in 0..2 { gyro_error = gyro_error.plus(gyro_error_left(slow_steps(motion, integrate_gyro(motion, gyro_error)), gyro_error)) }
     let rotations = integrate_gyro(motion, gyro_error)
@@ -283,15 +306,66 @@ priv fn motionless_reading(steps: [SlowStep]) -> Option<Vec3> {
 priv fn level(mut rotations: Vec<Quat>, times: [f64], steps: [SlowStep]) {
     let trust = [step.trust() for step in steps]
     if trust.fold(0.0, { total, t => total + t }) < 1.0 { for t in mut trust { t += 0.001 } }
-    let seconds = (steps.len().to_f64() * GRAVITY_STEP_SECONDS * 0.25).min(GRAVITY_SMOOTHING_SECONDS).max(0.3)
-    let spread = seconds / GRAVITY_STEP_SECONDS
-    let up_x = smoothed([steps[i].force.x * trust[i] for i in 0..steps.len()], spread)
-    let up_y = smoothed([steps[i].force.y * trust[i] for i in 0..steps.len()], spread)
-    let up_z = smoothed([steps[i].force.z * trust[i] for i in 0..steps.len()], spread)
+    let spread = GRAVITY_SMOOTHING_SECONDS / GRAVITY_STEP_SECONDS
+    let up_x = smoothed_in_bounds([steps[i].force.x * trust[i] for i in 0..steps.len()], spread)
+    let up_y = smoothed_in_bounds([steps[i].force.y * trust[i] for i in 0..steps.len()], spread)
+    let up_z = smoothed_in_bounds([steps[i].force.z * trust[i] for i in 0..steps.len()], spread)
     let lean = [Quat.between(Vec3 { x: up_x[i], y: up_y[i], z: up_z[i] }, UP) for i in 0..steps.len()]
     for i in 0..rotations.len() {
         let (before, after, share) = slow_step_at(times[i] - times[0], steps.len())
         rotations[i] = lean[before].mix(lean[after], share).after(rotations[i])
+    }
+}
+
+/// Removes high-frequency 3-axis shake from gyro rotations while preserving slow turns, lean, and pitch.
+priv fn fpv_smooth(mut rotations: Vec<Quat>, times: [f64]) {
+    if rotations.len() <= 1 { return }
+    let t0 = times[0]
+    let duration = (times[times.len() - 1] - t0).max(0.0)
+    let count = (duration / FPV_STEP_SECONDS).floor().to_u64() + 1
+    let grid: Vec<Quat> = Vec.with_capacity(count)
+    let cursor: u64 = 0
+    for i in 0..count {
+        let target = t0 + i.to_f64() * FPV_STEP_SECONDS
+        while cursor + 1 < times.len() && times[cursor + 1] <= target { cursor += 1 }
+        let q = if cursor + 1 < times.len() {
+            let step = times[cursor + 1] - times[cursor]
+            if step > 0.0 { rotations[cursor].mix(rotations[cursor + 1], ((target - times[cursor]) / step).clamp(0.0, 1.0)) } else { rotations[cursor] }
+        } else {
+            rotations[cursor]
+        }
+        // Keep consecutive quaternions in the same hemisphere before averaging.
+        if i > 0 {
+            let prev = grid[i - 1]
+            if prev.x * q.x + prev.y * q.y + prev.z * q.z + prev.w * q.w < 0.0 {
+                q = Quat { x: -q.x, y: -q.y, z: -q.z, w: -q.w }
+            }
+        }
+        grid.push(q)
+    }
+    let spread = FPV_SMOOTHING_SECONDS / FPV_STEP_SECONDS
+    let sx = smoothed([q.x for q in grid], spread)
+    let sy = smoothed([q.y for q in grid], spread)
+    let sz = smoothed([q.z for q in grid], spread)
+    let sw = smoothed([q.w for q in grid], spread)
+    let smooth_grid: Vec<Quat> = Vec.with_capacity(count)
+    for i in 0..count {
+        let norm2 = sx[i] * sx[i] + sy[i] * sy[i] + sz[i] * sz[i] + sw[i] * sw[i]
+        let q = if norm2 > 1.0e-12 {
+            let k = 1.0 / norm2.sqrt()
+            Quat { x: sx[i] * k, y: sy[i] * k, z: sz[i] * k, w: sw[i] * k }
+        } else {
+            grid[i]
+        }
+        smooth_grid.push(q)
+    }
+    for i in 0..rotations.len() {
+        let pos = ((times[i] - t0) / FPV_STEP_SECONDS).max(0.0)
+        let before = std.num.min(pos.to_u64(), count - 1)
+        let after = std.num.min(before + 1, count - 1)
+        let share = (pos - before.to_f64()).clamp(0.0, 1.0)
+        let base = smooth_grid[before].mix(smooth_grid[after], share)
+        rotations[i] = base.inverse().after(rotations[i])
     }
 }
 
@@ -327,6 +401,27 @@ priv fn smoothed(values: [f64], spread: f64) -> Vec<f64> {
         for offset in -reach..=reach {
             let w = weights[offset.abs().to_u64()]
             total += w * values[std.num.clamp(i + offset, 0, last).to_u64()]
+            weight += w
+        }
+        out.push(total / weight)
+    }
+    out
+}
+
+/// A bell-curve average over in-bounds samples only, so clip edges do not pile weight onto one sample.
+priv fn smoothed_in_bounds(values: [f64], spread: f64) -> Vec<f64> {
+    let reach = (spread * 3.0).ceil().to_i64()
+    let weights = [(-0.5 * (offset.to_f64() / spread) * (offset.to_f64() / spread)).exp() for offset in 0..=reach]
+    let last = values.len().to_i64() - 1
+    let out: Vec<f64> = Vec.with_capacity(values.len())
+    for i in 0..=last {
+        let lo = std.num.max(0, i - reach)
+        let hi = std.num.min(last, i + reach)
+        let total = 0.0
+        let weight = 0.0
+        for j in lo..=hi {
+            let w = weights[(j - i).abs().to_u64()]
+            total += w * values[j.to_u64()]
             weight += w
         }
         out.push(total / weight)

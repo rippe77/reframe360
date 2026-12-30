@@ -124,12 +124,17 @@ test "atempo_chain cascades extreme slow-mo and speed-ups cleanly within ffmpeg 
     assert atempo_chain(6.0).starts_with("atempo=2.0,atempo=2.0,atempo=")
 }
 
-test "MCP tool schema emits snake_case enum values and accepts camera_heading" {
+test "MCP tool schema emits snake_case enum values and accepts camera_heading and fpv" {
     let tools_json = ToolList.tools_json<Tool>()
     assert tools_json.contains("\"camera_heading\"")
+    assert tools_json.contains("\"fpv\"")
     assert !tools_json.contains("\"cameraheading\"")
     let parsed = Tool.called("recording_inspect", "{\"input_path\":\"a.insv\",\"reference_frame\":\"camera_heading\"}")?
     assert parsed is .RecordingInspect(_)
+    let parsed_fpv = Tool.called("shot_init", "{\"input_path\":\"a.insv\",\"reference_frame\":\"fpv\"}")?
+    assert parsed_fpv is .ShotInit(_)
+    let bad = try Tool.called("shot_init", "{\"input_path\":\"a.insv\",\"reference_frame\":\"bogus\"}")
+    assert bad is .Err(e) && e.message.contains("\"fpv\"")
 }
 
 test "output collision guard refuses overwriting inputs (including relative vs absolute) and recording_identity pairs LRV with INSV" {

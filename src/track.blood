@@ -214,6 +214,13 @@ pub fn SubjectTrack.status_at_frame(track: SubjectTrack, frame: u64) -> TrackSta
     if idx > 0 { track.samples[idx - 1].status } else { .Lost }
 }
 
+/// Honest observation status of the track at `source_time_s` seconds, independent of the caller clip's frame rate.
+pub fn SubjectTrack.status_at_time(track: SubjectTrack, source_time_s: f64) -> TrackStatus {
+    let fps = track.frame_rate.per_second().max(1.0)
+    let frame = (source_time_s.max(0.0) * fps).round().to_u64()
+    track.status_at_frame(frame)
+}
+
 /// Summarises contiguous frame ranges of a given status (`Measured`, `Interpolated`, or `Lost`).
 /// Bridges single-frame stride-2 `.Interpolated` interleaves between `.Measured` frames so a healthy
 /// stride-2 track reports one clean span instead of hundreds of 1-frame JSON objects, while keeping

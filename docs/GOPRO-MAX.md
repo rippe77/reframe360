@@ -25,7 +25,8 @@ For a 10-bit ProRes 422 HQ master, use `reframe360 clip export shot.json --color
 | --- | --- |
 | `world` | Keeps yaw fixed relative to the first frame of the recording while the body turns. Zero yaw is a local reference, independent of the trim point. |
 | `camera-heading` | Follows the body's heading with a level horizon. In shot JSON use `camera_heading` and set `heading_smoothing_s` in seconds. |
-| `camera` | Attaches the view to the camera body. Useful for comparing motion against the two stabilised modes. |
+| `fpv` | Smooths the MAX frame orientations on all three axes while keeping the camera's lean and pitch. |
+| `camera` | Attaches the view to the camera body. Useful for comparing motion against the stabilised modes. |
 
 Adjust the independent yaw, pitch, roll, field of view and source time curves in the shot. Leave `lens_profile` at `auto`. For a constant tilt error use the shot's `horizon_offset_deg` pitch and roll trims. Check any low-gravity, blur or seam warnings in both the preview and the final clip.
 

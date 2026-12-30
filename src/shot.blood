@@ -194,7 +194,7 @@ pub fn Shot.plan_resolved(shot: Shot, resolved: ResolvedShot, start_frame: u64, 
 /// Renders `[start_frame, end_frame)` of `resolved` to `output` using adaptive virtual blur and
 /// 16-bit optical-flow interpolation on `< 1x` slow-motion or frame-rate-upsampled frames. Returns `(interpolated_count, vfi_warning)`.
 pub fn Shot.render_resolved(shot: Shot, resolved: ResolvedShot, start_frame: u64, end_frame: u64, width: u64, height: u64, output: str, labels: Labels, mp4: Mp4Options, with_sound: bool, report: u64 -> bool) -> (u64, Option<str>) needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
-    let needs_interp = resolved.needs_interpolation(shot.clip.frame_rate.per_second())
+    let needs_interp = resolved.needs_interpolation(shot.clip.native_frame_rate().per_second())
     let vfi_path: Option<str> = if needs_interp { find_interpolator_path() } else { .None }
     let vfi_warning: Option<str> = if needs_interp && vfi_path is .None {
         .Some("This shot includes slow motion (< 1x) or frame-rate upsampling, but no frame interpolator binary (reframe360-vfi / REFRAME360_INTERPOLATOR) was found; in-between frames will repeat source frames.")

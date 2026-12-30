@@ -128,7 +128,7 @@ pub fn shot_init(asked: ShotInit) -> Reply needs { std.sys.Fs, std.sys.Process, 
         fail problem("${asked.input_path} is a flat video with no embedded reframe360 shot metadata. Pass an original .360 or .insv/.lrv recording to start a new shot, or use `clip inspect` / `clip frames` on flat videos (and an NLE such as DaVinci Resolve for flat-clip editing)")
     }
 
-    let clip = Clip.open(proxy_beside(asked.input_path))?
+    let clip = Clip.open(original_beside(asked.input_path))?
     let start_s = asked.start ?? 0.0
     let default_end = (start_s + 5.0).min(clip.duration())
     let end_s = asked.end ?? default_end
@@ -208,6 +208,7 @@ priv fn shot_spec_from_legacy_note(note: ClipNote, rate: FrameRate) -> ShotSpec 
     }
     let ref_frame = match note.mode_str {
         "follow" | "camera_heading" => Hold.CameraHeading,
+        "fpv" => Hold.Fpv,
         "camera" => Hold.Camera,
         _ => Hold.World,
     }
@@ -309,7 +310,7 @@ pub fn validate_resolved_shot(shot: Shot, resolved: ResolvedShot) -> ShotValidat
     let src_start = resolved.source_time_at(0.0)
     let src_end = resolved.source_time_at((n - 1).to_f64())
     let last_frame_time = clip.time_of(clip.frame_count - 1)
-    let half_frame = 0.5 * clip.time_of(1)
+    let half_frame = 0.5 * clip.time_of(1) + 1.0e-6
     if src_start < -half_frame || src_start > last_frame_time + half_frame {
         fail problem("shot starts at ${hundredths(src_start)}s, outside recording frame range 0..${hundredths(last_frame_time)}s")
     }
@@ -331,8 +332,7 @@ pub fn validate_resolved_shot(shot: Shot, resolved: ResolvedShot) -> ShotValidat
         let f_end = std.num.min(loaded.interval.to_frame.ceil().to_u64() + 1, n)
         let lost_flags: Vec<bool> = [false for _ in 0..n]
         for i in f_start..f_end {
-            let sf = clip.nearest_frame(resolved.source_time_at(i.to_f64()))
-            if loaded.track.status_at_frame(sf) is .Lost { lost_flags[i] = true }
+            if loaded.track.status_at_time(resolved.source_time_at(i.to_f64())) is .Lost { lost_flags[i] = true }
         }
         for r in pack_ranges(lost_flags, resolved, "follow track `${loaded.track.name}` is LOST on these frames — run `track correct` or release follow earlier") {
             track_lost_ranges.push(r.clone())
@@ -343,6 +343,7 @@ pub fn validate_resolved_shot(shot: Shot, resolved: ResolvedShot) -> ShotValidat
     let orig_path = original_beside(clip.path)
     let native_lens_px: f64 = if orig_path.ends_with(".insv") { 3840.0 } else { clip.lens_px.to_f64() }
     let native_ppd = if clip.is_max() { clip.lens_px.to_f64() / 90.0 } else { native_lens_px / 200.0 }
+    let native_fps = clip.native_frame_rate().per_second()
 
     let fastest = FastestPan { degrees_per_second: 0.0, at: 0.0 }
     let prev_dir = resolved.aim_at(0.0).direction()
@@ -370,7 +371,7 @@ pub fn validate_resolved_shot(shot: Shot, resolved: ResolvedShot) -> ShotValidat
         seam_flags.push(frame_crosses_seam(view, resolved.spec.width, resolved.spec.height, inv_rot))
         zoom_flags.push(view.pixels_per_degree() > native_ppd * 1.15)
         let play_spd = resolved.playback_speed_at(fi)
-        let src_step = play_spd * clip.frame_rate.per_second() / resolved.frame_rate.per_second().max(1.0)
+        let src_step = play_spd * native_fps / resolved.frame_rate.per_second().max(1.0)
         slow_flags.push(src_step > 0.001 && src_step < 0.999)
 
         // Raw gyro-spike motion blur on this source frame.
@@ -532,7 +533,7 @@ pub fn shot_validate(asked: ShotValidate) -> Reply needs { std.sys.Fs, std.sys.P
     if asked.offline_only {
         return Reply { facts: "{\"valid\":true,\"offline_only\":true}", pictures: [] }
     }
-    let shot = Shot.open_with_options(proxy_beside(spec.recording), spec.reference_frame, spec.heading_smoothing_s, spec.horizon_offset_deg, spec.lens_profile, .None)?
+    let shot = Shot.open_with_options(original_beside(spec.recording), spec.reference_frame, spec.heading_smoothing_s, spec.horizon_offset_deg, spec.lens_profile, .None)?
     let resolved = ResolvedShot.compile(spec, shot.clip.frame_rate)?
     let facts = validate_resolved_shot(shot, resolved)?
     Reply { facts: std.json.encode(facts), pictures: [] }
@@ -596,7 +597,7 @@ pub fn shot_preview(asked: ShotPreview, skip_max_lrv: bool, report: (u64, u64) -
     shot.prefer_max_lrv(asked.original || skip_max_lrv)
     let source = shot.clip.video_path()
     let source_quality = if std.text.ascii_lower_str(source).ends_with(".lrv") { "proxy" } else { "original" }
-    let resolved = ResolvedShot.compile(spec, shot.clip.frame_rate)?
+    let resolved = ResolvedShot.compile(spec, shot.clip.native_frame_rate())?
     let validation = validate_resolved_shot(shot, resolved)?
     let n = resolved.spec.duration_frames
     let start_f = asked.start_frame ?? 0
