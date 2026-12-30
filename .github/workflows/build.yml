@@ -2,7 +2,7 @@ name: Build
 
 on:
   push:
-    branches: [main]
+    branches: [main, local-render-speed]
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   pull_request:
 
@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   build:
+    if: github.ref != 'refs/heads/local-render-speed'
     strategy:
       fail-fast: false
       matrix:
@@ -57,8 +58,6 @@ jobs:
 
   windows:
     runs-on: windows-2025
-    env:
-      BLOOD_CPU: x86-64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,16 +72,16 @@ jobs:
           }
           pwsh -File .\install.ps1 -Version $version -InstallRoot "$env:RUNNER_TEMP\Blood" -NoPathUpdate
           "$env:RUNNER_TEMP\Blood\bin" >> $env:GITHUB_PATH
-      - run: blood pkg fetch
-      - run: blood check
-      - run: blood test
-      - run: blood build --lto thin -o reframe360.exe
+      - name: Build and test with 256 KiB Windows pipes
+        run: ./build-windows.ps1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-cli
+          if-no-files-found: error
           path: |
-            reframe360.exe
-            LICENSE
+            dist/windows/reframe360.exe
+            dist/windows/LICENSE
+            dist/windows/Blood-LICENSE.txt
 
   windows-media:
     runs-on: ubuntu-24.04
@@ -147,6 +146,7 @@ jobs:
             ffmpeg-windows-source.tar
 
   nix:
+    if: github.ref != 'refs/heads/local-render-speed'
     strategy:
       fail-fast: false
       matrix:

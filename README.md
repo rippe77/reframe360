@@ -90,6 +90,20 @@ Download the [Windows ZIP](https://github.com/joshp123/reframe360/releases/lates
 
 The ZIP covers scouting, reframing, preview, export and clip inspection. The default tracker and slow-motion interpolator require macOS. See [optional backends](#optional-backends-swappable) for overrides. The [FFmpeg sources and build script](https://github.com/joshp123/reframe360/releases/latest/download/ffmpeg-windows-source.tar) accompany each Windows release. The Windows build enables both libx264 and h264_nvenc. Only NVENC requires an NVIDIA GPU.
 
+#### Build this fork on Windows
+
+The `local-render-speed` branch uses [Blood's Windows pipe changes](https://github.com/rippe77/blood/commit/7352f74b360e84a7307298e9c6a71286a68d8a65) for 256 KiB streaming reads and writes between reframe360 and FFmpeg. The upstream release ZIP linked above is built separately.
+
+With PowerShell 7.3 or later, Blood 0.0.24, Git and Clang on PATH, run the following from the checkout.
+
+```powershell
+pwsh -NoProfile -File .\build-windows.ps1
+```
+
+The script downloads and verifies the pinned Blood sources on the first build, caches the standard library under `dist/`, runs the checks and tests, and writes the CLI and licenses to `dist/windows/`. Put `ffmpeg.exe` and `ffprobe.exe` next to the executable. Use this script for subsequent builds too. A plain `blood build` uses the compiler's default standard library unless you set an override.
+
+Pushes to `local-render-speed` run the same Windows build in GitHub Actions. The `reframe360-windows-x86_64` artifact includes the ZIP with FFmpeg and the MCP bundle.
+
 ### With Nix (Apple Silicon and Linux)
 
 Nix builds from source and bundles `ffmpeg`:

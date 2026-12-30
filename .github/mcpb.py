@@ -40,6 +40,7 @@ def package(target, folder):
     config = {"command": "${__dirname}/" + entry, "args": ["mcp"]}
     if platform == "win32":
         files.extend([
+            "Blood-LICENSE.txt",
             "ffmpeg.exe", "ffprobe.exe", "FFmpeg-COPYING.txt", "x264-COPYING.txt",
             "nv-codec-headers-COPYING.txt",
         ])
