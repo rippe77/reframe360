@@ -1,0 +1,43 @@
+name: Sync main from Josh
+
+on:
+  schedule:
+    - cron: '17 4 * * *' # Daily at 04:17 UTC
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/sync-josh-main.yml]
+
+permissions:
+  contents: write
+
+concurrency: sync-josh-main
+
+jobs:
+  sync:
+    if: github.repository == 'rippe77/reframe360' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge upstream main into the fork
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/joshp123/reframe360.git refs/heads/main
+          upstream=$(git rev-parse FETCH_HEAD)
+          if git merge-base --is-ancestor "$upstream" HEAD; then
+            echo "Already up to date with Josh's main ($upstream)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git merge --no-ff -m "Sync joshp123/reframe360 main at $upstream" "$upstream"
+          git diff --exit-code HEAD^1 HEAD -- .github/workflows/sync-josh-main.yml
+          git push origin HEAD:refs/heads/main
+          echo "Merged Josh's main ($upstream) into rippe77/reframe360 main." >> "$GITHUB_STEP_SUMMARY"
