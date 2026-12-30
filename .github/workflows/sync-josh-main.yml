@@ -1,4 +1,4 @@
-name: Sync main from Josh
+name: Sync Josh's main and test local-render-speed
 
 on:
   schedule:
@@ -9,7 +9,7 @@ on:
     paths: [.github/workflows/sync-josh-main.yml]
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency: sync-josh-main
 
@@ -18,6 +18,13 @@ jobs:
     if: github.repository == 'rippe77/reframe360' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      upstream: ${{ steps.upstream.outputs.sha }}
+      base: ${{ steps.plan.outputs.base }}
+      tree: ${{ steps.plan.outputs.tree }}
+      update: ${{ steps.plan.outputs.update }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -25,11 +32,13 @@ jobs:
           fetch-depth: 0
 
       - name: Merge upstream main into the fork
+        id: upstream
         shell: bash
         run: |
           set -euo pipefail
           git fetch --no-tags https://github.com/joshp123/reframe360.git refs/heads/main
           upstream=$(git rev-parse FETCH_HEAD)
+          echo "sha=$upstream" >> "$GITHUB_OUTPUT"
           if git merge-base --is-ancestor "$upstream" HEAD; then
             echo "Already up to date with Josh's main ($upstream)." >> "$GITHUB_STEP_SUMMARY"
             exit 0
@@ -41,3 +50,140 @@ jobs:
           git diff --exit-code HEAD^1 HEAD -- .github/workflows/sync-josh-main.yml
           git push origin HEAD:refs/heads/main
           echo "Merged Josh's main ($upstream) into rippe77/reframe360 main." >> "$GITHUB_STEP_SUMMARY"
+
+      # Use Josh's commit directly so the scheduler stays on main. Retry a
+      # pending update even when the previous run already synced main.
+      - name: Check whether local-render-speed can be merged cleanly
+        id: plan
+        shell: bash
+        env:
+          UPSTREAM: ${{ steps.upstream.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin refs/heads/local-render-speed
+          base=$(git rev-parse FETCH_HEAD)
+          if git merge-base --is-ancestor "$UPSTREAM" "$base"; then
+            echo "local-render-speed already contains $UPSTREAM." >> "$GITHUB_STEP_SUMMARY"
+            if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then exit 0; fi
+            # A manual run or workflow edit also exercises the build gates.
+            tree=$(git rev-parse "$base^{tree}")
+          else
+            if ! tree=$(git merge-tree --write-tree "$base" "$UPSTREAM"); then
+              echo "Automatic merge failed. Review local-render-speed against $UPSTREAM manually." >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            echo "update=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          echo "Testing local-render-speed ($base) with Josh's main ($UPSTREAM), tree $tree." >> "$GITHUB_STEP_SUMMARY"
+
+  validate:
+    needs: sync
+    if: needs.sync.outputs.tree != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.sync.outputs.base }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Reproduce the exact candidate on a read-only runner
+        shell: bash
+        env:
+          UPSTREAM: ${{ needs.sync.outputs.upstream }}
+          TREE: ${{ needs.sync.outputs.tree }}
+        run: |
+          set -euo pipefail
+          git -c user.name=ci -c user.email=ci@example.invalid merge --no-ff --no-commit "$UPSTREAM"
+          test "$(git write-tree)" = "$TREE"
+          grep -Eq '^[[:space:]]*toolchain: "0\.0\.24"' package.blood || {
+            echo "Review the Blood installers and Windows standard library pins for this toolchain."
+            exit 1
+          }
+
+      - name: Install Blood on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o install.sh https://raw.githubusercontent.com/anomalyco/blood/v0.0.24/tools/install/install.sh
+          echo "274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3  install.sh" | sha256sum --check
+          sh install.sh --version 0.0.24
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, test and build Linux x86_64
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          BLOOD_CC: clang-18
+          BLOOD_CPU: generic
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood check
+          blood test
+          blood build --lto thin -o reframe360
+          ./reframe360 --version
+
+      - name: Install Blood on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Set-Location $env:RUNNER_TEMP
+          curl.exe -fsSL --retry 3 -o install.ps1 https://raw.githubusercontent.com/anomalyco/blood/v0.0.24/tools/install/install.ps1
+          if ((Get-FileHash install.ps1 -Algorithm SHA256).Hash -ne 'd9d321a1b85fa34f6dd2ba8ebcf2ab4229d657381c043e84cebd7d6b281574df') {
+            throw 'Blood installer checksum mismatch'
+          }
+          pwsh -File .\install.ps1 -Version 0.0.24 -InstallRoot "$env:RUNNER_TEMP\Blood" -NoPathUpdate
+          "$env:RUNNER_TEMP\Blood\bin" >> $env:GITHUB_PATH
+
+      - name: Check, test and build Windows x64 with 256 KiB pipes
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./build-windows.ps1
+          ./dist/windows/reframe360.exe --version
+
+  publish:
+    needs: [sync, validate]
+    if: needs.sync.outputs.update == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: local-render-speed
+          fetch-depth: 0
+
+      - name: Push only the tree that passed both builds
+        shell: bash
+        env:
+          BASE: ${{ needs.sync.outputs.base }}
+          UPSTREAM: ${{ needs.sync.outputs.upstream }}
+          TREE: ${{ needs.sync.outputs.tree }}
+        run: |
+          set -euo pipefail
+          if [[ "$(git rev-parse HEAD)" != "$BASE" ]]; then
+            echo "local-render-speed changed during the builds. Run the workflow again." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git merge --no-ff -m "Merge tested joshp123/reframe360 main at $UPSTREAM" "$UPSTREAM"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
+          git push origin HEAD:refs/heads/local-render-speed
+          echo "Updated local-render-speed to $(git rev-parse HEAD) after Linux and Windows passed." >> "$GITHUB_STEP_SUMMARY"
