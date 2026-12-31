@@ -1,6 +1,16 @@
 /// A 360 clip on disk: its video streams and what the camera recorded alongside them.
 namespace reframe360
 
+/// How the two fisheye lenses are stored on disk.
+pub enum LensLayout {
+    /// Both lenses side by side in one video stream (proxies and single-file 4K/3K recordings).
+    SideBySide
+    /// Two separate video tracks in one file (X4, X5, X6 originals).
+    TwoTracks
+    /// Two separate single-track files: `Clip.path` (lens 0) and `back_path` (lens 1) (legacy X3 5.7K).
+    TwoFiles { back_path: str }
+}
+
 pub struct Clip {
     pub path: str
     pub recording: Recording
@@ -8,14 +18,19 @@ pub struct Clip {
     pub frame_count: u64
     /// Width and height of each lens's square picture.
     pub lens_px: u64
-    /// Originals hold one video track per lens; proxies hold both lenses side by side in one.
-    pub track_per_lens: bool
+    /// How the front and back lens streams are laid out.
+    pub layout: LensLayout
     /// Whether the picture is stored as limited-range BT.709, the form the stitcher reads.
     pub is_limited_bt709: bool
     pub is_10_bit: bool
     pub colour: RecordedColour
     /// When the recording began, in UTC, if the file says so.
     pub began: Option<std.time.Timestamp>
+}
+
+/// True when decoding reads two high-resolution streams (two tracks or two files) and hstacks them.
+pub fn Clip.is_dual_stream(clip: Clip) -> bool {
+    match clip.layout { .SideBySide => false, .TwoTracks | .TwoFiles { .. } => true }
 }
 
 /// Frames per second as a fraction, so that 30000/1001 stays exact.
@@ -46,27 +61,42 @@ priv struct ProbeStream {
 }
 
 pub fn Clip.open(path: str) -> Clip needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
-    let recording = Recording.open(path)?
-    let probed = probe(path)?
+    let open_path = canonical_primary_lens(path)
+    let recording = Recording.open(open_path)?
+    let probed = probe(open_path)?
     let streams = probed.streams
-    if streams.len() == 0 { fail problem("$path has no video") }
+    if streams.len() == 0 { fail problem("$open_path has no video") }
     let first = streams[0]
-    let track_per_lens = streams.len() > 1 && first.width == first.height
-    if !track_per_lens && first.width != 2 * first.height {
-        fail problem("$path is not a 360 recording: its picture is ${first.width}x${first.height}, not two lenses")
+    validate_legacy_recording(recording.camera, recording.sub_media_type, recording.window_side, recording.window_height, first.width, first.height, open_path)?
+    let frame_rate = parse_frame_rate(first.r_frame_rate) ?? fail fault("$open_path has no usable frame rate")
+    let front_frames = std.num.parse_u64(first.nb_frames) ?? recording.frame_times[0].len()
+    let (layout, frame_count) = if streams.len() > 1 && first.width == first.height {
+        (LensLayout.TwoTracks, front_frames)
+    } else if first.width == 2 * first.height {
+        (LensLayout.SideBySide, front_frames)
+    } else if first.width == first.height {
+        let back_path = legacy_secondary_lens_beside(open_path) ?? fail problem("$open_path holds only one fisheye lens (${first.width}x${first.height}). Keep its companion `_10_` lens file in the same folder")
+        let back_probed = probe(back_path)?
+        if back_probed.streams.is_empty() { fail problem("companion lens file $back_path has no video stream") }
+        let back = back_probed.streams[0]
+        if back.width != first.width || back.height != first.height {
+            fail problem("companion lens file $back_path (${back.width}x${back.height}) does not match $open_path (${first.width}x${first.height})")
+        }
+        let back_frames = std.num.parse_u64(back.nb_frames) ?? front_frames
+        (LensLayout.TwoFiles { back_path }, std.num.min(front_frames, back_frames))
+    } else {
+        fail problem("$open_path is not a 360 recording: its picture is ${first.width}x${first.height}, not two lenses")
     }
-    let frame_rate = parse_frame_rate(first.r_frame_rate) ?? fail fault("$path has no usable frame rate")
     align_exposures_to_frame_rate(mut recording, frame_rate.per_second())
-    let frame_count = std.num.parse_u64(first.nb_frames) ?? recording.frame_times[0].len()
-    if frame_count == 0 { fail problem("$path has no frames") }
+    if frame_count == 0 { fail problem("$open_path has no frames") }
     Clip {
-        path: path.clone()
+        path: open_path
         colour: RecordedColour.of(recording.colour_mode, first.color_transfer)
         recording
         frame_rate
         frame_count
         lens_px: first.height
-        track_per_lens
+        layout
         is_limited_bt709: first.color_range == "tv" && first.color_space == "bt709"
         is_10_bit: first.pix_fmt.contains("10")
         began: (try std.time.parse_rfc3339(probed.format.tags.creation_time)).ok()
@@ -134,6 +164,7 @@ pub fn Clip.lenses_with_profile(clip: Clip, lens_px: u64, profile: LensProfile) 
         lenses[i].centre_x += centre_shift
         lenses[i].centre_y += centre_shift
     }
+    legacy_apply_lens_calibration(clip.recording.camera, clip.lens_px, lens_px, mut lenses)
     lenses
 }
 
@@ -151,12 +182,15 @@ pub fn Clip.pose(clip: Clip, track: OrientationTrack, frame: u64) -> FramePose {
     FramePose { camera_from_world }
 }
 
-/// The small `LRV_..._01_NNN.lrv` the camera saves beside each `VID_..._00_NNN.insv`: same lenses, same motion, quick to
-/// read. Looking uses it when it is there.
-pub fn proxy_beside(path: str) -> str needs { std.sys.Fs } { sibling(path, ORIGINAL_NAME, PROXY_NAME) }
+/// The small `LRV_..._01_NNN.lrv` (or legacy `_11_`) the camera saves beside each `VID_..._00_NNN.insv`.
+pub fn proxy_beside(path: str) -> str needs { std.sys.Fs } {
+    legacy_proxy_beside(path) ?? sibling(path, ORIGINAL_NAME, PROXY_NAME)
+}
 
-/// The full-quality original beside a proxy. Rendering uses it when it is there.
-pub fn original_beside(path: str) -> str needs { std.sys.Fs } { sibling(path, PROXY_NAME, ORIGINAL_NAME) }
+/// The full-quality original beside a proxy (or legacy `_10_` secondary lens file).
+pub fn original_beside(path: str) -> str needs { std.sys.Fs } {
+    legacy_original_beside(path) ?? sibling(path, PROXY_NAME, ORIGINAL_NAME)
+}
 
 /// The frame rate of the paired `.insv` original when present, otherwise this clip's own frame rate.
 /// Keeps omitted shot frame rates and slow-motion checks on proxy previews consistent with `clip export`.

@@ -42,6 +42,10 @@ pub struct Recording {
     pub calibration: [Vec<f64>; 2]
     /// Side of the square of the calibration frame that the video shows.
     pub window_side: f64
+    /// Height of the calibration window when non-square (e.g. cropped Bullet Time); 0 when square/unset.
+    pub window_height: f64 = 0.0
+    /// Camera sub-media capture mode (protobuf field 26.1: 0 normal, 1 Bullet Time, 2 Timelapse, 6 Active HDR, 9 TimeShift).
+    pub sub_media_type: u64 = 0
     /// See `FisheyeLens.cover_scale`.
     pub cover_scale: f64
     /// In a file with one video track per lens, the track that holds the front lens.
@@ -89,6 +93,8 @@ priv struct Metadata {
     first_frame_us: u64 = 0
     readout_ms: f64 = 0.0
     window_side: f64 = 0.0
+    window_height: f64 = 0.0
+    sub_media_type: u64 = 0
     motion_delay_ms: f64 = 0.0
     force_range_g: f64 = 16.0
     turn_range_dps: f64 = 2000.0
@@ -116,6 +122,7 @@ pub fn Overview.read(path: str) -> Overview needs { std.sys.Fs } fails { Problem
 
 /// Optical cover scale for an explicit lens profile override.
 pub fn Recording.cover_scale_for(recording: Recording, profile: LensProfile) -> f64 {
+    if legacy_cover_scale(recording.camera) is .Some(fixed) { return fixed }
     match profile {
         .Auto => recording.cover_scale,
         .Bare => 1.0,
@@ -244,9 +251,11 @@ priv fn written_out(recorded_at: u64) -> str {
 
 priv fn parse_overview(file: [u8], path: str) -> Overview fails { Problem } {
     let metadata = read_metadata(file, path)?
+    let stamped = written_out(metadata.recorded_at)
+    let recorded_at = if stamped.is_empty() { legacy_recorded_at_from_path(path) } else { stamped }
     Overview {
         camera: metadata.camera
-        recorded_at: written_out(metadata.recorded_at)
+        recorded_at
         seconds: metadata.seconds
         colour_mode: metadata.colour_mode
         thumbnail: thumbnail(file)
@@ -261,7 +270,7 @@ priv fn thumbnail(file: [u8]) -> Option<Thumbnail> {
     if bytes.len() < header_bytes { return .None }
     let width = bytes.load_u32_le(16).to_u64()
     let height = bytes.load_u32_le(20).to_u64()
-    if width == 0 || width % 2 != 0 || height % 2 != 0 || bytes.len() - header_bytes != width * height * 3 / 2 { return .None }
+    if width == 0 || width > 4096 || width % 2 != 0 || height == 0 || height > 4096 || height % 2 != 0 || bytes.len() - header_bytes != width * height * 3 / 2 { return .None }
     .Some(Thumbnail { width, height, nv12: bytes[header_bytes..].to_vec() })
 }
 
@@ -269,19 +278,23 @@ priv fn parse_recording(file: [u8], path: str) -> Recording fails { Problem } {
     let metadata = read_metadata(file, path)?
     let calibration = lens_calibrations(metadata) ?? fail fault("$path (${metadata.camera}) has no factory lens calibration that reframe360 can read")
     let motion_span = record(file, RECORD_MOTION) ?? fail fault("$path (${metadata.camera}) has no motion data, so its horizon cannot be levelled")
-    if !metadata.motion_is_raw { fail fault("$path (${metadata.camera}) records its motion in a form that reframe360 cannot read yet. It reads the X4, X5 and X6") }
+    if !metadata.motion_is_raw { fail fault("$path (${metadata.camera}) records its motion in a form that reframe360 cannot read yet. It reads the X3, X4, X5 and X6") }
     let motion_bytes = file[motion_span.from_byte..motion_span.to_byte]
     if motion_bytes.len() < 2 * MOTION_SAMPLE_BYTES { fail fault("$path has no motion samples") }
     let clock_start = motion_bytes.load_u64_le(0)
     let front = record(file, RECORD_EXPOSURE_FRONT) ?? fail fault("$path has no exposure times, so its frames cannot be matched to the camera's motion")
-    let back = record(file, RECORD_EXPOSURE_BACK) ?? front
+    let back = if legacy_uses_single_exposure_table(metadata.camera) { front } else { record(file, RECORD_EXPOSURE_BACK) ?? front }
     let (front_times, front_exposures) = frame_times_and_exposures(file[front.from_byte..front.to_byte], clock_start, metadata)
     let (back_times, back_exposures) = frame_times_and_exposures(file[back.from_byte..back.to_byte], clock_start, metadata)
+    let stamped = written_out(metadata.recorded_at)
+    let recorded_at = if stamped.is_empty() { legacy_recorded_at_from_path(path) } else { stamped }
     Recording {
         camera: metadata.camera.clone()
-        recorded_at: written_out(metadata.recorded_at)
+        recorded_at
         colour_mode: metadata.colour_mode.clone()
         window_side: if metadata.window_side > 0.0 { metadata.window_side } else { calibration[0][25] }
+        window_height: metadata.window_height
+        sub_media_type: metadata.sub_media_type
         calibration
         cover_scale: cover_scale(metadata)
         front_track: if metadata.tracks_in_calibration_order { 0 } else { 1 }
@@ -301,10 +314,13 @@ pub fn record(file: [u8], wanted: u8) -> Option<Span> {
 pub fn has_trailer(file: [u8]) -> bool { file.len() >= FOOTER_BYTES && file[file.len() - 32..].eq(TRAILER_MAGIC) }
 
 /// Every record that holds something, with its number.
+/// Uses the type-0 directory table on X4/X5/X6, and delegates to the quarantined legacy backwards
+/// walker when no directory table is present (X3).
 priv fn records(file: [u8]) -> Vec<(u8, Span)> {
     let found: Vec<(u8, Span)> = []
     if !has_trailer(file) { return found }
     let footer = file.len() - FOOTER_BYTES
+    if file[footer + 1] != 0 { return legacy_trailer_records(file) }
     let trailer_bytes = file.load_u32_le(footer + 38).to_u64()
     let directory_bytes = file.load_u32_le(footer + 2).to_u64()
     if trailer_bytes > file.len() || directory_bytes > footer { return found }
@@ -316,6 +332,7 @@ priv fn records(file: [u8]) -> Vec<(u8, Span)> {
         if size > 0 && start + size <= footer { found.push((file[entry], Span { from_byte: start, to_byte: start + size })) }
         entry += 10
     }
+    if found.is_empty() { return legacy_trailer_records(file) }
     found
 }
 
@@ -332,7 +349,11 @@ priv fn parse_metadata(message: [u8]) -> Metadata fails { proto.Error } {
             22 => found.colour_mode = reader.string(message, field)?,
             24 => found.first_frame_us = reader.uint64(message, field)?,
             25 => found.readout_ms = reader.double(message, field)?,
-            27 => found.window_side = child_number(message, reader, field, 3)?.to_f64(),
+            26 => found.sub_media_type = child_number(message, reader, field, 1)?,
+            27 => {
+                found.window_side = child_number(message, reader, field, 3)?.to_f64()
+                found.window_height = child_number(message, reader, field, 4)?.to_f64()
+            },
             28 => found.motion_delay_ms = reader.double(message, field)?,
             54 => found.short_calibration = reader.string(message, field)?,
             62 => found.motion_is_raw = reader.uint64(message, field)? == 1,
@@ -362,6 +383,7 @@ priv fn child_number(message: [u8], parent: proto.Reader, field: proto.Field, wa
 /// of or found by itself. Its effect was measured where the two lenses must agree: X6 with ND64 filters on four clips of
 /// our own, the guards of X4 and X5 in orbis-reframe's notes.
 priv fn cover_scale(metadata: Metadata) -> f64 {
+    if legacy_cover_scale(metadata.camera) is .Some(fixed) { return fixed }
     let was_set = match metadata.cover_setting { 4 | 5 | 7 | 8 | 9 | 12 => true, _ => false }
     let was_found = match metadata.cover_detected { 1 | 2 | 4 | 5 | 6 | 7 | 8 => true, _ => false }
     if !was_set && !was_found { return 1.0 }
@@ -413,18 +435,18 @@ priv fn motion_samples(bytes: [u8], clock_start: u64, metadata: Metadata) -> Vec
         let at = i * MOTION_SAMPLE_BYTES
         samples.push(MotionSample {
             time: (bytes.load_u64_le(at) - clock_start).to_f64() / 1.0e6
-            force: chip_axes_to_camera(bytes, at + 8).scaled(force_unit)
-            turn_rate: chip_axes_to_camera(bytes, at + 14).scaled(turn_unit)
+            force: chip_axes_to_camera(metadata.camera, bytes, at + 8).scaled(force_unit)
+            turn_rate: chip_axes_to_camera(metadata.camera, bytes, at + 14).scaled(turn_unit)
         })
     }
     samples
 }
 
-priv fn chip_axes_to_camera(bytes: [u8], at: u64) -> Vec3 {
+priv fn chip_axes_to_camera(camera: str, bytes: [u8], at: u64) -> Vec3 {
     let x = bytes.load_u16_le(at).to_f64() - 32768.0
     let y = bytes.load_u16_le(at + 2).to_f64() - 32768.0
     let z = bytes.load_u16_le(at + 4).to_f64() - 32768.0
-    Vec3 { x: -z, y: x, z: -y }
+    legacy_chip_axes_to_camera(camera, x, y, z)
 }
 
 /// Exposures are recorded from before the first video frame, so counting starts at the one stamped as that frame. The

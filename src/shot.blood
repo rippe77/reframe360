@@ -19,7 +19,7 @@ pub fn Shot.open_with_options(path: str, hold: Hold, follow_seconds: f64, horizo
     let track = OrientationTrack.solve_with_offset(clip.recording, hold, follow_seconds, horizon_offset)
     let grade: Option<Grade> = match grading {
         .Look { path: table } => .Some(Grade.from_cube(table)?),
-        .Rec709 => if clip.colour is .ILog { .Some(Grade.i_log()) } else { .None },
+        .Rec709 => match clip.colour { .ILog => .Some(Grade.i_log()), .X3Log => .Some(Grade.x3_log()), _ => .None },
         .None => .None,
     }
     Shot { clip, track, grade, lens_profile }

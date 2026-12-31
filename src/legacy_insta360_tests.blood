@@ -1,0 +1,121 @@
+/// Unit tests for the quarantined legacy Insta360 camera layer (`src/legacy_insta360.blood`).
+namespace reframe360
+
+priv fn legacy_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 24) & 0xff).to_u8())
+}
+
+/// Builds a synthetic footer-v3 Insta360 file without a type-0 Offsets directory (X3 / ONE X2 layout).
+priv fn build_legacy_v3_trailer(items: [(u8, u8, Vec<u8>)]) -> Vec<u8> {
+    let file: Vec<u8> = [0u8 for _ in 0..64]
+    let trailer_start = file.len()
+    for (fmt, kind, payload) in items {
+        for b in payload { file.push(b) }
+        file.push(fmt)
+        file.push(kind)
+        legacy_push_u32_le(mut file, payload.len().to_u32())
+    }
+    // 32 bytes zero padding + 4-byte trailer length + 4-byte version (3) + 32-byte magic = 72 bytes after last 6-byte descriptor.
+    for _ in 0..32 { file.push(0) }
+    let trailer_bytes = (file.len() - trailer_start + 4 + 4 + 32).to_u32()
+    legacy_push_u32_le(mut file, trailer_bytes)
+    legacy_push_u32_le(mut file, 3u32)
+    for b in std.bytes.of_str(TRAILER_MAGIC) { file.push(b) }
+    file
+}
+
+test "legacy footer-v3 backwards walk reads records without a directory table" {
+    let file = build_legacy_v3_trailer([
+        (0u8, RECORD_EXPOSURE_FRONT, [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
+        (0u8, RECORD_MOTION, [42u8 for _ in 0..40]),
+        (1u8, RECORD_METADATA, [7u8, 8, 9, 10, 11]),
+    ])
+    assert has_trailer(file.view_of())
+    let meta = record(file.view_of(), RECORD_METADATA)
+    assert meta is .Some(m) && (m.to_byte - m.from_byte) == 5 && file[m.from_byte] == 7
+    let motion = record(file.view_of(), RECORD_MOTION)
+    assert motion is .Some(mo) && (mo.to_byte - mo.from_byte) == 40 && file[mo.from_byte] == 42
+    let exp = record(file.view_of(), RECORD_EXPOSURE_FRONT)
+    assert exp is .Some(ex) && (ex.to_byte - ex.from_byte) == 16 && file[ex.from_byte] == 1
+}
+
+test "legacy filename timestamp fallback formats camera timestamps cleanly" {
+    assert legacy_recorded_at_from_path("/dir/VID_20240101_120000_00_001.insv") == "2024-01-01 12:00:00"
+    assert legacy_recorded_at_from_path("LRV_20240102_093015_11_002.lrv") == "2024-01-02 09:30:15"
+    assert legacy_recorded_at_from_path("renamed_clip.insv") == ""
+}
+
+test "legacy X3 file pairing resolves _00_, _10_, _11_ LRV, and _01_ LRV and hides _10_ from listing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("reframe360-x3-pair-")?
+        let root = dir.path()
+        let ok: Option<()> = try {
+            let p00 = std.path.join_in(std.path.host_flavor(), root, "VID_20240101_120000_00_001.insv")
+            let p10 = std.path.join_in(std.path.host_flavor(), root, "VID_20240101_120000_10_001.insv")
+            let p11 = std.path.join_in(std.path.host_flavor(), root, "LRV_20240101_120000_11_001.lrv")
+            std.sys.Fs.write(p00, std.bytes.of_str("primary"))?
+            std.sys.Fs.write(p10, std.bytes.of_str("plain mp4 without trailer"))?
+            std.sys.Fs.write(p11, std.bytes.of_str("proxy"))?
+
+            assert is_secondary_lens_file(p10)
+            assert !is_secondary_lens_file(p00)
+            assert canonical_primary_lens(p10) == p00
+            assert legacy_secondary_lens_beside(p00) is .Some(found) && found == p10
+            assert proxy_beside(p00) == p11
+            assert original_beside(p11) == p00
+            assert original_beside(p10) == p00
+
+            let videos: Vec<str> = []
+            let listed = recordings_in(root, mut videos)?
+            assert listed.len() == 1 && listed[0] == p00
+
+            // If _10_ carries its own Insta360 trailer, treat it as an independent file rather than lens 1.
+            let own_trailer = build_legacy_v3_trailer([(1u8, RECORD_METADATA, [1u8, 2, 3])])
+            std.sys.Fs.write(p10, own_trailer)?
+            assert legacy_secondary_lens_beside(p00) is .None
+        }
+        let _ = try std.r#test.TempDir.close(move dir)
+        assert ok is .Some(_)
+    }
+}
+
+test "legacy validation accepts X3 5.7K/4K/HDR/3K and refuses Bullet Time and Timelapse cleanly" {
+    assert (try validate_legacy_recording("Insta360 X3", 0, 5760.0, 5760.0, 2880, 2880, "a.insv")) is .Ok(_)
+    assert (try validate_legacy_recording("Insta360 X3", 6, 5760.0, 5760.0, 2880, 2880, "hdr.insv")) is .Ok(_)
+    assert (try validate_legacy_recording("Insta360 X3", 0, 5760.0, 5760.0, 3840, 1920, "4k.insv")) is .Ok(_)
+    assert (try validate_legacy_recording("Insta360 X3", 0, 5888.0, 5888.0, 2944, 1472, "3k.insv")) is .Ok(_)
+
+    assert (try validate_legacy_recording("Insta360 X3", 1, 5760.0, 2880.0, 3840, 960, "bt.insv")) is .Err(e) && e.message.contains("Bullet Time")
+    assert (try validate_legacy_recording("Insta360 X3", 2, 5760.0, 5760.0, 2880, 2880, "tl.insv")) is .Err(e) && e.message.contains("Timelapse")
+    assert (try validate_legacy_recording("Insta360 X3", 9, 5760.0, 5760.0, 2880, 2880, "ts.insv")) is .Err(e) && e.message.contains("TimeShift")
+    assert (try validate_legacy_recording("Insta360 X3", 0, 5760.0, 2880.0, 2880, 1440, "me.insv")) is .Err(_)
+}
+
+test "legacy X3 3K 100 fps emits an obvious shift-left warning while 5.7K/4K/X6 do not" {
+    let w3k = legacy_clip_warnings("Insta360 X3", 1472, 100.0)
+    assert w3k.len() == 1 && w3k[0].contains("3K") && w3k[0].contains("lag 1 frame")
+    assert legacy_clip_warnings("Insta360 X3", 2880, 29.97).is_empty()
+    assert legacy_clip_warnings("Insta360 X3", 1920, 60.0).is_empty()
+    assert legacy_clip_warnings("Insta360 X6", 1472, 100.0).is_empty()
+}
+
+test "X3 LOG colour mode is distinct from I-Log and matches official X3 LUT endpoints and mid-grey" {
+    let c = RecordedColour.of("log", "bt709")
+    assert c is .X3Log && c.name() == "X3 LOG"
+    assert FinishedColour.of(c, .None).said.contains("X3 LOG")
+    assert FinishedColour.of(c, .Rec709).said.contains("X3 LOG")
+
+    let g = Grade.x3_log()
+    let black = g.apply(std.simd.f32x4.from_array([0.0f32, 0.0, 0.0, 0.0]))
+    assert black.lane(0).abs() < 0.005 && black.lane(1).abs() < 0.005 && black.lane(2).abs() < 0.005
+    let white = g.apply(std.simd.f32x4.from_array([1.0f32, 1.0, 1.0, 0.0]))
+    assert (white.lane(0) - 1.0).abs() < 0.005 && (white.lane(1) - 1.0).abs() < 0.005 && (white.lane(2) - 1.0).abs() < 0.005
+    // Published X3-LUT-V1.0.0.cube maps (0.5, 0.5, 0.5) -> (0.4117, 0.4117, 0.4263).
+    let mid = g.apply(std.simd.f32x4.from_array([0.5f32, 0.5, 0.5, 0.0]))
+    assert (mid.lane(0).to_f64() - 0.4117).abs() < 0.02
+    assert (mid.lane(1).to_f64() - 0.4117).abs() < 0.02
+    assert (mid.lane(2).to_f64() - 0.4263).abs() < 0.02
+}

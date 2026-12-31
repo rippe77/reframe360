@@ -55,34 +55,45 @@ priv fn decode_command(clip: Clip, frames: [u64], lens_px: u64) -> std.sys.RawCo
 }
 
 priv fn decode_selected(clip: Clip, frames: [u64], lens_px: u64, chosen: str, scanning: bool) -> std.sys.RawCommand needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let on_video_hardware = (clip.track_per_lens || scanning) && std.os.target() is .MacOs
+    let dual = clip.is_dual_stream()
+    let on_video_hardware = (dual || scanning) && std.os.target() is .MacOs
     let filter_threads = if std.os.target() is .Windows {
         let cpus = std.num.parse_u64(std.sys.Env.var("NUMBER_OF_PROCESSORS") ?? "") ?? 1
-        decode_filter_threads(clip.track_per_lens, frames.len(), scanning, cpus)
+        decode_filter_threads(dual, frames.len(), scanning, cpus)
     } else { 1u64 }
     let args: Vec<str> = [ffmpeg_path(), "-nostdin", "-v", "error", "-filter_complex_threads", "$filter_threads"]
-    // The hardware decodes one picture at a time. More threads would only each hold on to one, 14 for each lens.
-    if on_video_hardware { args.append_move(["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld", "-threads", "1"]) }
     let first = frames[0]
-    if first > 0 { args.append_move(["-ss", "${clip.time_of(first) - 0.5 * clip.time_of(1)}"]) }
+    let seek: Option<str> = if first > 0 { .Some("${clip.time_of(first) - 0.5 * clip.time_of(1)}") } else { .None }
+    // The hardware decodes one picture at a time. More threads would only each hold on to one, 14 for each lens.
+    push_decode_input(mut args, on_video_hardware, seek, clip.path.clone())
     let front = clip.recording.front_track
-    let filter = "[0:v:0]$chosen"
-    if on_video_hardware {
-        let fetch = "$chosen,hwdownload,format=${if clip.is_10_bit { "p010le" } else { "nv12" }}"
-        filter = if clip.track_per_lens {
-            "[0:v:$front]$fetch[front];[0:v:${1 - front}]$fetch[back];[front][back]hstack"
-        } else { "[0:v:0]$fetch" }
-    } else if clip.track_per_lens {
-        filter = "[0:v:$front]$chosen[front];[0:v:${1 - front}]$chosen[back];[front][back]hstack"
+    let stage = if on_video_hardware {
+        "$chosen,hwdownload,format=${if clip.is_10_bit { "p010le" } else { "nv12" }}"
+    } else {
+        chosen.clone()
+    }
+    let filter = match clip.layout {
+        .SideBySide => "[0:v:0]$stage",
+        .TwoTracks => "[0:v:$front]$stage[front];[0:v:${1 - front}]$stage[back];[front][back]hstack",
+        .TwoFiles { back_path } => {
+            push_decode_input(mut args, on_video_hardware, seek, back_path.clone())
+            "[0:v:0]$stage[front];[1:v:0]$stage[back];[front][back]hstack"
+        },
     }
     if lens_px != clip.lens_px { filter.push(",scale=${lens_px * 2}:$lens_px:flags=area") }
     if !clip.is_limited_bt709 { filter.push(",scale=out_range=tv:out_color_matrix=bt709") }
     filter.push(",format=p010le")
     args.append_move([
-        "-i", clip.path.clone(), "-filter_complex", filter, "-frames:v", "${frames.len()}", "-fps_mode", "passthrough",
+        "-filter_complex", filter, "-frames:v", "${frames.len()}", "-fps_mode", "passthrough",
         "-thread_queue_size", "1", "-f", "rawvideo", "-",
     ])
     raw_command(args)
+}
+
+priv fn push_decode_input(mut args: Vec<str>, on_video_hardware: bool, seek: Option<str>, input_path: str) {
+    if on_video_hardware { args.append_move(["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld", "-threads", "1"]) }
+    if seek is .Some(ts) { args.append_move(["-ss", ts.clone()]) }
+    args.append_move(["-i", input_path.clone()])
 }
 
 /// ffmpeg crashes when 4,000 frames are listed to it.
@@ -138,7 +149,7 @@ priv fn raw_command(args: [str]) -> std.sys.RawCommand { std.sys.RawCommand.new(
 pub fn read_single_frames(clip: Clip, frames: [u64], lens_px: u64) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let commands = [decode_command(clip, [frame], lens_px) for frame in frames]
     let times = [clip.time_of(frame) for frame in frames]
-    read_pictures(commands, if clip.track_per_lens { 1 } else { 4 }, lens_pictures_bytes(lens_px), clip.path, times)?
+    read_pictures(commands, if clip.is_dual_stream() { 1 } else { 4 }, lens_pictures_bytes(lens_px), clip.path, times)?
 }
 
 priv fn read_pictures(commands: Vec<std.sys.RawCommand>, at_once: u64, picture_bytes: u64, path: str, times: [f64]) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {

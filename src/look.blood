@@ -18,6 +18,8 @@ priv struct RecordingInspectFacts {
     swings: Vec<Swing>
     raw_blur_spikes: Vec<BlurSpike>
     low_gravity_trust_ranges: Vec<LowGravityRange>
+    @std.Json(omit_empty: true)
+    warnings: Vec<str> = []
 }
 
 pub fn recording_inspect(asked: RecordingInspect) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Problem } {
@@ -114,6 +116,7 @@ pub fn recording_inspect(asked: RecordingInspect) -> Reply needs { std.tasks.Tas
         swings: swings(clip, range_start, range_end)
         raw_blur_spikes: raw_blur_spikes(clip, range_start, range_end, asked.width, asked.fov)
         low_gravity_trust_ranges: shot.track.low_gravity_trust_ranges(clip, range_start, range_end)
+        warnings: legacy_clip_warnings(clip.recording.camera, clip.lens_px, clip.frame_rate.per_second())
     }
     Reply { facts: std.json.encode(facts), pictures: [Canvas.jpeg(sheet.canvas)?] }
 }

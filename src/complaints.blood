@@ -147,7 +147,7 @@ pub fn Complaint.without_paths(complaint: Complaint, text: str) -> str needs { s
             if path.len() >= 3 { told = told.replace(path, "[name]") }
             continue
         }
-        for found in [path.clone(), proxy_beside(path), original_beside(path)] {
+        for found in legacy_paired_paths(path) {
             told = told.replace(found, "[path]")
             let name = portable_name(found)
             if names_a_file(name) { told = told.replace(name, "[file]") }

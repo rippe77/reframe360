@@ -1,6 +1,6 @@
 # reframe360
 
-Lets an AI agent inspect, track, stabilise, reframe, and export raw 360° video from Insta360 cameras (X4, X4 Air, X5, X6) over [MCP](https://modelcontextprotocol.io) or the command line, without Insta360 Studio.
+Lets an AI agent inspect, track, stabilise, reframe, and export raw 360° video from Insta360 cameras (X4, X4 Air, X5, X6, plus legacy X3) over [MCP](https://modelcontextprotocol.io) or the command line, without Insta360 Studio.
 
 https://github.com/user-attachments/assets/459e4abf-515b-4c0b-a3a0-ab3377f56ac9
 
@@ -125,7 +125,8 @@ Every tool accepts `complaints` (`--complaints` on CLI). When `REFRAME360_COMPLA
 
 - **Insta360 X6, X5, X4, X4 Air:** Supported on raw `.insv` originals and `.lrv` proxies, including I-Log, standard Rec.709, bare lenses, ND filters, and lens guards (`--lens-profile auto|bare|nd|guard`).
 - **Dolby Vision (HLG):** Export with `--color-grade none` or a `.cube` LUT for HLG.
-- **X3 and older:** Unsupported.
+- **Legacy Insta360 X3:** Supported via a quarantined legacy-camera layer for 5.7K dual-file (`_00_`/`_10_` + `_11_` LRV), 4K single-file (`_00_` + `_01_` LRV), standard/Vivid/Active HDR, and X3 LOG (`--color-grade rec709`, `none`, or `.cube`). 3K 100 fps is best-effort with explicit warnings in `recording inspect` and `shot validate`; Bullet Time and Timelapse/TimeShift are refused cleanly.
+- **ONE X2 and older:** Unsupported.
 
 ## Building and Testing from Source
 
