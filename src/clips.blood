@@ -59,6 +59,7 @@ pub fn recording_list(asked: RecordingList) -> Reply needs { std.tasks.Tasks, st
     let shown = paths[asked.skip..after]
     let sheet = Sheet.new(std.num.max(shown.len(), 1), 1, 2, 1)
     let i_log = Grade.i_log()
+    let x3_log = Grade.x3_log()
     let recordings: Vec<ListedRecording> = []
     let unreadable: Vec<str> = []
     for path in shown {
@@ -87,7 +88,11 @@ pub fn recording_list(asked: RecordingList) -> Reply needs { std.tasks.Tasks, st
                 let fps = if probed.streams.is_empty() { 0.0 } else { match parse_frame_rate(probed.streams[0].r_frame_rate) { .Some(r) => hundredths(r.per_second()), .None => 0.0 } }
                 let frames = if probed.streams.is_empty() { 0 } else { std.num.parse_u64(probed.streams[0].nb_frames) ?? (overview.seconds.to_f64() * fps).round().to_u64() }
                 let still = match overview.thumbnail {
-                    .Some(thumbnail) => thumbnail.drawn(i_log, colour is .ILog, sheet.tile_width, sheet.tile_height),
+                    .Some(thumbnail) => match colour {
+                        .ILog => thumbnail.drawn(i_log, true, sheet.tile_width, sheet.tile_height),
+                        .X3Log => thumbnail.drawn(x3_log, true, sheet.tile_width, sheet.tile_height),
+                        _ => thumbnail.drawn(i_log, false, sheet.tile_width, sheet.tile_height),
+                    },
                     .None => [],
                 }
                 (overview, colour, fps, frames, still)
@@ -137,7 +142,7 @@ pub fn recordings_in(folder: str, mut videos: Vec<str>) -> Vec<str> needs { std.
         let path = std.path.join_in(std.path.host_flavor(), folder, entry.name)
         if entry.kind is .Dir {
             found.append_move(recordings_in(path, mut videos)?)
-        } else if entry.name.ends_with(".360") || entry.name.ends_with(".insv") {
+        } else if entry.name.ends_with(".360") || (entry.name.ends_with(".insv") && !is_secondary_lens_file(path)) {
             found.push(path)
         } else if entry.name.ends_with(".lrv") && original_beside(path) == path {
             // A GoPro companion belongs to the .360 entry and has no independent recording identity.

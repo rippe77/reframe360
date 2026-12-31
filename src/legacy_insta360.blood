@@ -1,0 +1,221 @@
+/// Quarantined support for legacy Insta360 cameras (currently Insta360 X3) that predate the
+/// unified X4/X5/X6 container format.
+///
+/// Modern Insta360 cameras (X4, X4 Air, X5, X6) write a single `.insv` with two video tracks, a
+/// type-0 trailer directory table, a `field 7` timestamp, and `I_Log`/Rec.709/HLG colour.
+/// Legacy cameras differ at the container, pairing, trailer, and mode-validation boundary; keeping
+/// all legacy quirks in this module prevents camera-specific branches from leaking into the rest
+/// of the pipeline.
+namespace reframe360
+
+pub fn is_legacy_x3(camera: str) -> bool { camera == "Insta360 X3" }
+
+/// Legacy X3 writes one shared exposure table for both lenses (record 12, when present, is empty).
+pub fn legacy_uses_single_exposure_table(camera: str) -> bool { is_legacy_x3(camera) }
+
+/// Sequential backwards walk for footer-v3 Insta360 trailers that have no type-0 Offsets directory
+/// table (used by X3 and ONE X2). Each record is `[payload][format:u8, type:u8, size:u32 LE]`.
+pub fn legacy_trailer_records(file: [u8]) -> Vec<(u8, Span)> {
+    let found: Vec<(u8, Span)> = []
+    if !has_trailer(file) { return found }
+    let footer = file.len() - FOOTER_BYTES
+    let trailer_bytes = file.load_u32_le(footer + 38).to_u64()
+    if trailer_bytes < FOOTER_BYTES || trailer_bytes > file.len() { return found }
+    let offset = FOOTER_BYTES
+    while offset < trailer_bytes {
+        let hdr = file.len() - offset
+        let kind = file[hdr + 1]
+        let size = file.load_u32_le(hdr + 2).to_u64()
+        if size > trailer_bytes - offset { break }
+        let start = hdr - size
+        if size > 0 { found.push((kind, Span { from_byte: start, to_byte: hdr })) }
+        if offset + size + 6 > trailer_bytes { break }
+        offset += size + 6
+    }
+    found
+}
+
+/// Refuses unsupported legacy capture modes cleanly with actionable explanations before decode.
+pub fn validate_legacy_recording(
+    camera: str,
+    sub_media_type: u64,
+    window_dst_w: f64,
+    window_dst_h: f64,
+    stream_w: u64,
+    stream_h: u64,
+    path: str,
+) fails { Problem } {
+    if !is_legacy_x3(camera) { return }
+    // Bullet Time (sub_media_type == 1) crops the top and bottom of each fisheye (e.g. 3840x960,
+    // dst 5760x2880) so the recording is not a full 360-degree sphere.
+    if sub_media_type == 1 || stream_w > 2 * stream_h || (window_dst_w > 0.0 && window_dst_h > 0.0 && (window_dst_w - window_dst_h).abs() > 1.0) {
+        fail problem("$path ($camera) is a Bullet Time or cropped partial-sphere recording (${stream_w}x$stream_h), not a full 360-degree sphere, so reframe360 cannot reframe it")
+    }
+    // X3 Timelapse (2) and TimeShift (9) time frames via record 0x0600 rather than 1:1 exposures.
+    if sub_media_type == 2 || sub_media_type == 9 {
+        fail problem("$path ($camera) is a legacy Timelapse/TimeShift recording, which uses a separate frame-timestamp table that reframe360 does not support yet")
+    }
+    if stream_w != stream_h && stream_w != 2 * stream_h {
+        fail problem("$path ($camera) is a non-spherical or Me Mode recording (${stream_w}x$stream_h), not a full dual-fisheye 360 recording")
+    }
+}
+
+/// Legacy X3 does not write protobuf field 7 (`creation_time`), so derive the recording clock
+/// timestamp from the camera's filename `VID_YYYYMMDD_HHMMSS_...` or `LRV_YYYYMMDD_HHMMSS_...`.
+pub fn legacy_recorded_at_from_path(path: str) -> str {
+    let name = std.path.file_name_in(std.path.host_flavor(), path) ?? ""
+    let parts = name.split("_")
+    if parts.len() < 3 { return "" }
+    let d = parts[1]
+    let t = parts[2]
+    if d.len() != 8 || t.len() != 6 { return "" }
+    if (try std.num.parse_u64(d)).ok() is .None || (try std.num.parse_u64(t)).ok() is .None { return "" }
+    "${d[0..4]}-${d[4..6]}-${d[6..8]} ${t[0..2]}:${t[2..4]}:${t[4..6]}"
+}
+
+/// Maps raw IMU chip axes `(x, y, z)` into reframe360's camera frame `(right, down, forward)`.
+pub fn legacy_chip_axes_to_camera(camera: str, x: f64, y: f64, z: f64) -> Vec3 {
+    if is_legacy_x3(camera) {
+        return Vec3 { x: -z, y: x, z: -y }
+    }
+    Vec3 { x: -z, y: x, z: -y }
+}
+
+/// Legacy X3 has no measured lens-guard cover scale; never apply X4/X5/X6 cover-scale guesses.
+pub fn legacy_cover_scale(camera: str) -> Option<f64> {
+    if is_legacy_x3(camera) { .Some(1.0) } else { .None }
+}
+
+/// Best-effort 3K 100 fps lens-1 optical adjustment on Insta360 X3 (orbis-reframe measurement:
+/// +0.51 deg pitch on lens 1, -0.36% horizontal centre shift on lens 1, x1.0008 focal scale).
+pub fn legacy_apply_lens_calibration(camera: str, source_lens_px: u64, decoded_lens_px: u64, mut lenses: [FisheyeLens; 2]) {
+    if !is_legacy_x3(camera) || source_lens_px != 1472 { return }
+    for i in 0..2 {
+        lenses[i].focal_x *= 1.0008
+        lenses[i].focal_y *= 1.0008
+    }
+    lenses[1].centre_x -= 0.0036 * decoded_lens_px.to_f64()
+    let pitch_fix = Quat.about_y(radians(0.51)).matrix()
+    lenses[1].lens_from_camera = pitch_fix.multiply(lenses[1].lens_from_camera)
+}
+
+/// Shift-left warnings for best-effort legacy modes (surfaced by `recording inspect` and `shot validate`).
+pub fn legacy_clip_warnings(camera: str, source_lens_px: u64, fps: f64) -> Vec<str> {
+    if is_legacy_x3(camera) && source_lens_px == 1472 {
+        return ["Best-effort legacy mode (Insta360 X3 3K ${fps.round().to_u64()} fps): lens 1 can lag 1 frame behind lens 0 with no metadata flag, which may cause slight seam ghosting during fast turns"]
+    }
+    []
+}
+
+/// Parsed Insta360 filename `<kind>_<date>_<time>_<digits>_<number><extension>`.
+priv struct LegacyName { folder: str, kind: str, date: str, time: str, digits: str, number: str, ext: str }
+
+priv fn split_insta_name(path: str) -> Option<LegacyName> {
+    let flavor = std.path.host_flavor()
+    let name = std.path.file_name_in(flavor, path) ?? ""
+    let parts = name.split("_")
+    if parts.len() != 5 { return .None }
+    let ext = if parts[4].ends_with(".insv") { ".insv" } else if parts[4].ends_with(".lrv") { ".lrv" } else { return .None }
+    let number = parts[4][..parts[4].len() - ext.len()].clone()
+    let folder = std.path.parent_in(flavor, path) ?? ""
+    .Some(LegacyName {
+        folder
+        kind: parts[0].clone()
+        date: parts[1].clone()
+        time: parts[2].clone()
+        digits: parts[3].clone()
+        number
+        ext: ext.clone()
+    })
+}
+
+priv fn join_insta_name(n: LegacyName, kind: str, digits: str, ext: str) -> str {
+    std.path.join_in(std.path.host_flavor(), n.folder, "${kind}_${n.date}_${n.time}_${digits}_${n.number}${ext}")
+}
+
+/// True for a legacy secondary lens-1 companion file (`VID_..._10_NNN.insv`), which holds no
+/// trailer of its own and is opened alongside `_00_` rather than listed as a separate recording.
+pub fn is_secondary_lens_file(path: str) -> bool {
+    match split_insta_name(path) {
+        .Some(n) => n.kind == "VID" && n.digits == "10" && n.ext == ".insv",
+        .None => false,
+    }
+}
+
+/// If `path` is a legacy `_10_` secondary lens file and its primary `_00_` sibling exists, return `_00_`.
+pub fn canonical_primary_lens(path: str) -> str needs { std.sys.Fs } {
+    let n = split_insta_name(path) ?? return path.clone()
+    if n.kind == "VID" && n.digits == "10" && n.ext == ".insv" {
+        let primary = join_insta_name(n, "VID", "00", ".insv")
+        if std.sys.Fs.exists(primary) ?? false { return primary }
+    }
+    path.clone()
+}
+
+/// For a legacy 5.7K `_00_` recording, returns its companion `_10_` lens-1 file if it exists and
+/// carries no Insta360 trailer of its own.
+pub fn legacy_secondary_lens_beside(path: str) -> Option<str> needs { std.sys.Fs } {
+    let n = split_insta_name(path) ?? return .None
+    if n.kind != "VID" || n.digits != "00" || n.ext != ".insv" { return .None }
+    let back = join_insta_name(n, "VID", "10", ".insv")
+    if !(std.sys.Fs.exists(back) ?? false) { return .None }
+    // A valid lens-1 companion file is a plain MP4 with no Insta360 trailer of its own.
+    if (try open_map(back)).ok() is .Some(map) {
+        let has_own_trailer = has_trailer(map.view_of())
+        let _ = try std.ReadMap.close(move map)
+        if has_own_trailer { return .None }
+    }
+    .Some(back)
+}
+
+/// Finds a proxy beside an original: checks legacy `_11_` (X3 5.7K) as well as standard `_01_`.
+pub fn legacy_proxy_beside(path: str) -> Option<str> needs { std.sys.Fs } {
+    let n = split_insta_name(path) ?? return .None
+    if n.kind != "VID" || (n.digits != "00" && n.digits != "10") || n.ext != ".insv" { return .None }
+    for digits in ["11", "01"] {
+        let candidate = join_insta_name(n, "LRV", digits, ".lrv")
+        if std.sys.Fs.exists(candidate) ?? false { return .Some(candidate) }
+    }
+    .None
+}
+
+/// Finds the primary `_00_` original beside a legacy `_11_` proxy, `_01_` proxy, or `_10_` lens-1 file.
+pub fn legacy_original_beside(path: str) -> Option<str> needs { std.sys.Fs } {
+    let n = split_insta_name(path) ?? return .None
+    let is_proxy = n.kind == "LRV" && (n.digits == "11" || n.digits == "01") && n.ext == ".lrv"
+    let is_back = n.kind == "VID" && n.digits == "10" && n.ext == ".insv"
+    if !is_proxy && !is_back { return .None }
+    let candidate = join_insta_name(n, "VID", "00", ".insv")
+    if std.sys.Fs.exists(candidate) ?? false { .Some(candidate) } else { .None }
+}
+
+/// Returns all sibling paths that belong to the same recording (`_00_`, `_10_`, `_11_` LRV, `_01_` LRV).
+pub fn legacy_paired_paths(path: str) -> Vec<str> {
+    let out: Vec<str> = [path.clone()]
+    let n = split_insta_name(path) ?? return out
+    let candidates = [
+        join_insta_name(n, "VID", "00", ".insv"),
+        join_insta_name(n, "VID", "10", ".insv"),
+        join_insta_name(n, "LRV", "11", ".lrv"),
+        join_insta_name(n, "LRV", "01", ".lrv"),
+    ]
+    for c in candidates {
+        if !out.contains(c) { out.push(c.clone()) }
+    }
+    out
+}
+
+/// Multiplies two 3x3 row-major matrices (`a` applied after `b`).
+priv fn Mat3.multiply(a: Mat3, b: Mat3) -> Mat3 {
+    let col_x = Vec3 { x: b.x.x, y: b.y.x, z: b.z.x }
+    let col_y = Vec3 { x: b.x.y, y: b.y.y, z: b.z.y }
+    let col_z = Vec3 { x: b.x.z, y: b.y.z, z: b.z.z }
+    let rx = a.apply(col_x)
+    let ry = a.apply(col_y)
+    let rz = a.apply(col_z)
+    Mat3 {
+        x: Vec3 { x: rx.x, y: ry.x, z: rz.x }
+        y: Vec3 { x: rx.y, y: ry.y, z: rz.y }
+        z: Vec3 { x: rx.z, y: ry.z, z: rz.z }
+    }
+}

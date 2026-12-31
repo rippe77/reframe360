@@ -42,7 +42,11 @@ pub fn recording_and_paired(path: str) -> Vec<str> needs { std.sys.Fs } {
         let stem: view str = path[..path.len() - 4]
         return [path.clone(), "${stem}.LRV", "${stem}.lrv"]
     }
-    [path.clone(), proxy_beside(path), original_beside(path)]
+    let out = legacy_paired_paths(path)
+    for extra in [proxy_beside(path), original_beside(path)] {
+        if !out.contains(extra) { out.push(extra.clone()) }
+    }
+    out
 }
 
 /// Collects every input path referenced by a shot (shot file, recording + proxy/original, tracks, and LUT).
@@ -462,6 +466,9 @@ pub fn validate_resolved_shot(shot: Shot, resolved: ResolvedShot) -> ShotValidat
     if !low_grav.is_empty() {
         warnings.push("${low_grav.len()} low-gravity-trust interval(s): inspect horizon stability during sustained turns/swings")
     }
+    for w in legacy_clip_warnings(clip.recording.camera, clip.lens_px, clip.frame_rate.per_second()) {
+        warnings.push(w.clone())
+    }
 
     let last_f = (n - 1).to_f64()
     let cut_handoff = CutHandoff {
@@ -642,7 +649,7 @@ pub fn shot_preview(asked: ShotPreview, skip_max_lrv: bool, report: (u64, u64) -
         let (interp_count, vfi_warning) = shot.render_resolved(resolved, start_f, end_f, pw, ph, out_path, labels, mp4, resolved.spec.sound is .Clip, { done => report(done, end_f - start_f) })?
         let facts = ShotPreviewFacts {
             is_preview: true
-            decoder: shot.clip.decoder.backend(shot.clip.max_lrv is .None && shot.clip.track_per_lens && std.os.target() is .MacOs)
+            decoder: shot.clip.decoder.backend(shot.clip.max_lrv is .None && shot.clip.is_dual_stream() && std.os.target() is .MacOs)
             encoder
             source_quality
             output_path: .Some(out_path)
@@ -790,7 +797,7 @@ pub fn clip_export(asked: ClipExport, report: (u64, u64) -> bool) -> Reply needs
 
     let expected_trc = match grading {
         .Rec709 | .Look { .. } => "bt709",
-        .None => match shot.clip.colour { .Hlg => "arib-std-b67", .Rec709 => "bt709", .ILog => "" },
+        .None => match shot.clip.colour { .Hlg => "arib-std-b67", .Rec709 => "bt709", .ILog | .X3Log => "" },
     }
     // Frame `i` may legitimately repeat frame `i-1` ONLY during an intentional freeze (`speed < 0.05`)
     // or when slow-motion/upsampling intentionally fell back without an interpolator binary (`vfi_warning is .Some`).
@@ -822,7 +829,7 @@ pub fn clip_export(asked: ClipExport, report: (u64, u64) -> bool) -> Reply needs
     }
 
     let facts = ClipExportFacts {
-        decoder: shot.clip.decoder.backend(shot.clip.track_per_lens && std.os.target() is .MacOs)
+        decoder: shot.clip.decoder.backend(shot.clip.is_dual_stream() && std.os.target() is .MacOs)
         output_path: asked.output_path.clone()
         encoder
         colour: colour.said

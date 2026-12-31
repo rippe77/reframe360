@@ -24,18 +24,26 @@ pub fn Grading.named(name: str) -> Grading fails { Problem } {
     }
 }
 
-/// How a recording holds its colour. Its video stream says Rec.709 even when it is I-Log; only the camera's own notes
+/// How a recording holds its colour. Its video stream says Rec.709 even when it is log; only the camera's own notes
 /// tell.
 @derive(Copy, Eq)
-pub enum RecordedColour { ILog, Hlg, Rec709 }
+pub enum RecordedColour { ILog, X3Log, Hlg, Rec709 }
 
 /// `mode` is the camera's name for it, `curve` the video stream's.
 pub fn RecordedColour.of(mode: str, curve: str) -> RecordedColour {
-    if mode == "I_Log" { .ILog } else if curve == "arib-std-b67" { .Hlg } else { .Rec709 }
+    if mode == "I_Log" {
+        .ILog
+    } else if mode == "log" {
+        .X3Log
+    } else if curve == "arib-std-b67" {
+        .Hlg
+    } else {
+        .Rec709
+    }
 }
 
 pub fn RecordedColour.name(colour: RecordedColour) -> str {
-    match colour { .ILog => "I-Log", .Hlg => "HLG", .Rec709 => "Rec.709" }
+    match colour { .ILog => "I-Log", .X3Log => "X3 LOG", .Hlg => "HLG", .Rec709 => "Rec.709" }
 }
 
 /// The colour a finished clip has: in words for whoever opens it next, and as the video stream names it.
@@ -47,12 +55,17 @@ pub fn FinishedColour.of(recorded: RecordedColour, grading: Grading) -> Finished
     match grading {
         .Look { path } => FinishedColour { said: "${recorded.name()} put through ${portable_name(path)}", stream_names: NAMED_REC709 },
         .Rec709 => FinishedColour {
-            said: if recorded is .ILog { "Rec.709, converted from I-Log. Putting an I-Log LUT on it would convert it twice" } else { "Rec.709, as recorded" }
+            said: match recorded {
+                .ILog => "Rec.709, converted from I-Log. Putting an I-Log LUT on it would convert it twice",
+                .X3Log => "Rec.709, converted from X3 LOG. Putting an X3 LOG LUT on it would convert it twice",
+                _ => "Rec.709, as recorded",
+            }
             stream_names: NAMED_REC709
         },
         .None => match recorded {
-            // No name in a video stream stands for I-Log.
+            // No name in a video stream stands for Insta360 log curves.
             .ILog => FinishedColour { said: "I-Log, not graded: Rec.2020 gamut, Insta360 I-Log curve. It looks grey until it is graded or converted, for example with Insta360's I-Log to Rec.709 LUT", stream_names: "" },
+            .X3Log => FinishedColour { said: "X3 LOG, not graded: Insta360 X2/X3 LOG curve. It looks flat until it is graded or converted, for example with Insta360's X3 LOG to Rec.709 LUT", stream_names: "" },
             .Hlg => FinishedColour { said: "HLG, not graded: Rec.2020 gamut, HLG curve", stream_names: ":color_primaries=bt2020:color_trc=arib-std-b67" },
             .Rec709 => FinishedColour { said: "Rec.709, as recorded", stream_names: NAMED_REC709 },
         },
@@ -87,6 +100,40 @@ pub fn Grade.i_log() -> Grade {
         }
     }
     Grade { side: GRADE_SIDE, table }
+}
+
+/// Insta360 X2/X3 LOG to Rec.709: analytical tone curve and linear-light colour matrix fitted to
+/// Insta360's published `X3-LUT-V1.0.0.cube` (mean error 1.1 of 255 levels across the 65^3 cube).
+pub fn Grade.x3_log() -> Grade {
+    let table: Vec<f32> = Vec.with_capacity(GRADE_SIDE * GRADE_SIDE * GRADE_SIDE * 4)
+    let step = 1.0 / (GRADE_SIDE - 1).to_f64()
+    let gamma = 1.85
+    let inv_gamma = 1.0 / gamma
+    for b in 0..GRADE_SIDE {
+        let bl = x3_tone_b(b.to_f64() * step).pow(gamma)
+        for g in 0..GRADE_SIDE {
+            let gl = x3_tone_rg(g.to_f64() * step).pow(gamma)
+            for r in 0..GRADE_SIDE {
+                let rl = x3_tone_rg(r.to_f64() * step).pow(gamma)
+                let ro = (1.45244 * rl - 0.45800 * gl + 0.00555 * bl).clamp(0.0, 1.0).pow(inv_gamma)
+                let go = (-0.18177 * rl + 1.17803 * gl + 0.00374 * bl).clamp(0.0, 1.0).pow(inv_gamma)
+                let bo = (-0.18762 * rl - 0.46887 * gl + 1.65649 * bl).clamp(0.0, 1.0).pow(inv_gamma)
+                table.push(ro.to_f32())
+                table.push(go.to_f32())
+                table.push(bo.to_f32())
+                table.push(0.0)
+            }
+        }
+    }
+    Grade { side: GRADE_SIDE, table }
+}
+
+priv fn x3_tone_rg(x: f64) -> f64 {
+    (x * (0.37021 + x * (1.37518 + x * (-1.12944 + x * 0.38405)))).clamp(0.0, 1.0)
+}
+
+priv fn x3_tone_b(x: f64) -> f64 {
+    (x * (0.44612 + x * (1.24944 + x * (-1.05314 + x * 0.35758)))).clamp(0.0, 1.0)
 }
 
 /// A `.cube` file.

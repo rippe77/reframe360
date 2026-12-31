@@ -1,6 +1,6 @@
 # reframe360
 
-Lets an AI agent inspect, track, stabilise, reframe, and export raw 360° video from Insta360 cameras (X4, X4 Air, X5, X6) and [GoPro MAX 5.6K](docs/GOPRO-MAX.md) over [MCP](https://modelcontextprotocol.io) or the command line.
+Lets an AI agent inspect, track, stabilise, reframe, and export raw 360° video from Insta360 cameras (X4, X4 Air, X5, X6, plus legacy X3) and [GoPro MAX 5.6K](docs/GOPRO-MAX.md) over [MCP](https://modelcontextprotocol.io) or the command line.
 
 **GoPro MAX support is experimental.** For camera-original `.360` files, [build from source](#building-and-testing-from-source). The v0.6.5 binaries predate MAX support.
 
@@ -163,7 +163,8 @@ Every tool accepts `complaints` (`--complaints` on CLI). When `REFRAME360_COMPLA
 - **GoPro MAX 5.6K** (experimental) reads body-fixed `.360` originals with two HEVC strips and GPMF telemetry. Keep an optional matching `.LRV` beside the `.360` for faster scouting, tracking and previews. Use `--original` for detailed checks. Exports always use the `.360`. See [commands, format limits and tests](docs/GOPRO-MAX.md).
 - **Insta360 X6, X5, X4, X4 Air:** Supported on raw `.insv` originals and `.lrv` proxies, including I-Log, standard Rec.709, bare lenses, ND filters, and lens guards (`--lens-profile auto|bare|nd|guard`).
 - **Dolby Vision (HLG):** Export with `--color-grade none` or a `.cube` LUT for HLG.
-- **X3 and older:** Unsupported.
+- **Legacy Insta360 X3:** Supported via a quarantined legacy-camera layer for 5.7K dual-file (`_00_`/`_10_` + `_11_` LRV), 4K single-file (`_00_` + `_01_` LRV), standard/Vivid/Active HDR, and X3 LOG (`--color-grade rec709`, `none`, or `.cube`). 3K 100 fps is best-effort with explicit warnings in `recording inspect` and `shot validate`; Bullet Time and Timelapse/TimeShift are refused cleanly.
+- **ONE X2 and older:** Unsupported.
 
 ## Building and Testing from Source
 
